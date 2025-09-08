@@ -345,8 +345,16 @@ impl ApplicationHandler<GradientFlowState> for GradientFlowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         #[allow(unused_mut)]
         let mut window_attributes = Window::default_attributes()
-            .with_title("Gradient Flow")
+            .with_title("")
             .with_inner_size(winit::dpi::LogicalSize::new(800.0, 600.0));
+
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            window_attributes = window_attributes
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true);
+        }
 
         #[cfg(target_arch = "wasm32")]
         {

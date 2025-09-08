@@ -36,6 +36,3 @@ path = "src/main.rs"
 name = "tutorial2-challenge"
 path = "src/challenge.rs"
 
-[[bin]]
-name = "gradient-flow"
-path = "src/gradient_flow.rs"

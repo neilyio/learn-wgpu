@@ -18,6 +18,9 @@ members = [
     # showcase
     "code/showcase/*",
 
+    # experiments
+    "code/experiments",
+
     "run-wasm", "demo_server",
 ]
 exclude = [
