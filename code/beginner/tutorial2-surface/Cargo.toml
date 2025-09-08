@@ -14,6 +14,7 @@ env_logger = "0.10"
 log = "0.4"
 wgpu = "26.0.1"
 pollster = "0.3"
+bytemuck = "1.0"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1.6"
@@ -34,3 +35,7 @@ path = "src/main.rs"
 [[bin]]
 name = "tutorial2-challenge"
 path = "src/challenge.rs"
+
+[[bin]]
+name = "gradient-flow"
+path = "src/gradient_flow.rs"
