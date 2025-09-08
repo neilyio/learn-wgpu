@@ -1,4 +1,5 @@
-use std::{iter, sync::Arc, time::Instant};
+use std::{iter, sync::Arc};
+use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
     event::*,

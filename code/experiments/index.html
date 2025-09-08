@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta content="text/html;charset=utf-8" http-equiv="Content-Type"/>
+    <title>Radial Quilt - WASM Test</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 20px;
+        background-color: black;
+        color: white;
+        font-family: Arial, sans-serif;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+      #canvas {
+        border: 1px solid #333;
+        background-color: #111;
+      }
+      .loading {
+        margin: 20px 0;
+        text-align: center;
+      }
+      h1 {
+        margin-bottom: 20px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Radial Quilt - WebAssembly Demo</h1>
+    <div class="loading" id="loading">Loading...</div>
+    <canvas id="canvas" width="800" height="600"></canvas>
+
+    <!-- Note the usage of `type=module` here as this is an ES6 module -->
+    <script type="module">
+      import init, { run_web } from './pkg/radial_quilt.js';
+
+      async function run() {
+        try {
+          console.log('Loading WASM module...');
+          await init();
+          console.log('WASM module loaded successfully');
+          
+          document.getElementById('loading').textContent = 'Starting radial quilt...';
+          
+          // Call the WASM function
+          run_web();
+          
+          document.getElementById('loading').textContent = 'Radial quilt is running!';
+          
+        } catch (error) {
+          // Filter out wasm-bindgen's control flow "errors"
+          if (error.message && error.message.includes("This isn't actually an error!")) {
+            // This is just wasm-bindgen's control flow, not a real error
+            console.log('WASM loaded (ignoring wasm-bindgen control flow message)');
+            document.getElementById('loading').textContent = 'Radial quilt is running!';
+            return;
+          }
+          
+          console.error('Error loading WASM:', error);
+          document.getElementById('loading').textContent = 'Error: ' + error.message;
+          document.getElementById('loading').style.color = 'red';
+        }
+      }
+
+      run();
+    </script>
+  </body>
+</html>
