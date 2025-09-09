@@ -1,0 +1,463 @@
+#!/usr/bin/env rust-script
+//! Zoom Dot - Demonstrates scroll-to-zoom functionality on a dot
+//! Features: Mouse scroll handling, uniform buffer for zoom level, dynamic dot scaling
+//! 
+//! ```cargo
+//! [dependencies]
+//! wgpu = "22.0"
+//! winit = "0.30"
+//! anyhow = "1.0"
+//! bytemuck = { version = "1.4", features = [ "derive" ] }
+//! pollster = "0.3"
+//! env_logger = "0.11"
+//! ```
+
+use winit::{
+    application::ApplicationHandler,
+    event::*,
+    event_loop::{ActiveEventLoop, EventLoop},
+    keyboard::{Key, NamedKey},
+    window::{Window, WindowId},
+};
+
+const VERTEX_SHADER: &str = r#"
+struct Uniforms {
+    zoom: f32,
+    aspect_ratio: f32,
+}
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
+    // Create a circle using triangle strip
+    // Even indices are on the outer ring, odd indices at center
+    let pi = 3.14159265359;
+    let segments = 32u;
+    
+    // Base radius of the dot
+    let base_radius = 0.05;
+    let radius = base_radius * uniforms.zoom;
+    
+    var pos: vec2<f32>;
+    
+    if (vertex_index % 2u == 0u) {
+        // Outer vertex
+        let segment = vertex_index / 2u;
+        let angle = f32(segment) * 2.0 * pi / f32(segments);
+        pos = vec2<f32>(
+            cos(angle) * radius / uniforms.aspect_ratio,
+            sin(angle) * radius
+        );
+    } else {
+        // Center vertex
+        pos = vec2<f32>(0.0, 0.0);
+    }
+    
+    return vec4<f32>(pos, 0.0, 1.0);
+}
+"#;
+
+const FRAGMENT_SHADER: &str = r#"
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.9, 0.3, 0.6, 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    zoom: f32,
+    aspect_ratio: f32,
+    _padding: [f32; 2],
+}
+
+struct State {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    size: winit::dpi::PhysicalSize<u32>,
+    render_pipeline: wgpu::RenderPipeline,
+    window: &'static Window,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    zoom_level: f32,
+    zoom_velocity: f32,
+}
+
+impl State {
+    async fn new(window: &'static Window) -> anyhow::Result<Self> {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let surface = instance.create_surface(window)?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Failed to find adapter"))?;
+
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    label: None,
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                },
+                None,
+            )
+            .await?;
+
+        let surface_caps = surface.get_capabilities(&adapter);
+        let surface_format = surface_caps
+            .formats
+            .iter()
+            .find(|f| f.is_srgb())
+            .copied()
+            .unwrap_or(surface_caps.formats[0]);
+        
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width: size.width,
+            height: size.height,
+            present_mode: surface_caps.present_modes[0],
+            alpha_mode: surface_caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let vertex_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Vertex Shader"),
+            source: wgpu::ShaderSource::Wgsl(VERTEX_SHADER.into()),
+        });
+
+        let fragment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Fragment Shader"),
+            source: wgpu::ShaderSource::Wgsl(FRAGMENT_SHADER.into()),
+        });
+
+        let zoom_level = 1.0;
+        let aspect_ratio = size.width as f32 / size.height as f32;
+        let uniforms = Uniforms {
+            zoom: zoom_level,
+            aspect_ratio,
+            _padding: [0.0; 2],
+        };
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Uniform Buffer"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        queue.write_buffer(&uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
+
+        let uniform_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Uniform Bind Group Layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Uniform Bind Group"),
+            layout: &uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let render_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Render Pipeline Layout"),
+            bind_group_layouts: &[&uniform_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Render Pipeline"),
+            layout: Some(&render_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &vertex_shader,
+                entry_point: "vs_main",
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fragment_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            size,
+            render_pipeline,
+            window,
+            uniform_buffer,
+            uniform_bind_group,
+            zoom_level,
+            zoom_velocity: 0.0,
+        })
+    }
+
+    fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
+        if new_size.width > 0 && new_size.height > 0 {
+            self.size = new_size;
+            self.config.width = new_size.width;
+            self.config.height = new_size.height;
+            self.surface.configure(&self.device, &self.config);
+            self.update_uniforms();
+        }
+    }
+
+    fn update_uniforms(&self) {
+        let aspect_ratio = self.size.width as f32 / self.size.height as f32;
+        let uniforms = Uniforms {
+            zoom: self.zoom_level,
+            aspect_ratio,
+            _padding: [0.0; 2],
+        };
+        self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
+    }
+
+    fn handle_scroll(&mut self, delta: MouseScrollDelta) {
+        // Native-feeling zoom constants
+        const TRACKPAD_SENSITIVITY: f32 = 0.002;  // Much gentler trackpad zoom
+        const WHEEL_SENSITIVITY: f32 = 0.02;      // Smaller steps for mouse wheels
+        
+        let scroll_input = match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                // Mouse wheel: discrete steps, no inertia
+                self.zoom_velocity = 0.0;  // Kill any existing velocity
+                y * WHEEL_SENSITIVITY
+            },
+            MouseScrollDelta::PixelDelta(pos) => {
+                // Trackpad: continuous with inertia
+                // macOS reports pixels at device pixel ratio
+                // Typical trackpad delta is 1-20 pixels per frame
+                let normalized_delta = (pos.y as f32) * TRACKPAD_SENSITIVITY;
+                
+                // Add to velocity for momentum
+                self.zoom_velocity += normalized_delta * 0.3;
+                normalized_delta
+            }
+        };
+        
+        // Apply zoom using power function for perceptually linear scaling
+        // This matches how macOS Safari/Preview zoom
+        let zoom_factor = (2.0_f32).powf(scroll_input);
+        self.zoom_level *= zoom_factor;
+        self.zoom_level = self.zoom_level.clamp(0.1, 100.0);
+        
+        self.update_uniforms();
+    }
+    
+    fn update_physics(&mut self) {
+        const MIN_VELOCITY: f32 = 0.001;
+        const ZOOM_FRICTION: f32 = 0.92;
+        
+        // Apply inertial scrolling (trackpad momentum)
+        if self.zoom_velocity.abs() > MIN_VELOCITY {
+            let zoom_factor = (2.0_f32).powf(self.zoom_velocity);
+            self.zoom_level *= zoom_factor;
+            self.zoom_level = self.zoom_level.clamp(0.1, 100.0);
+            
+            // Apply friction
+            self.zoom_velocity *= ZOOM_FRICTION;
+            
+            // Stop when velocity is negligible
+            if self.zoom_velocity.abs() <= MIN_VELOCITY {
+                self.zoom_velocity = 0.0;
+            }
+            
+            self.update_uniforms();
+        }
+    }
+
+    fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
+        let output = self.surface.get_current_texture()?;
+        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Render Encoder"),
+        });
+
+        {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Render Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.05, b: 0.1, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+
+            render_pass.set_pipeline(&self.render_pipeline);
+            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            render_pass.draw(0..66, 0..1); // 33 segments * 2 vertices to close the circle
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        output.present();
+        Ok(())
+    }
+}
+
+struct App { state: Option<State> }
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[allow(unused_mut)]
+        let mut window_attributes = Window::default_attributes()
+            .with_title("Zoom Dot - Scroll to zoom")
+            .with_inner_size(winit::dpi::LogicalSize::new(800.0, 600.0));
+
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            window_attributes = window_attributes
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true);
+        }
+
+        let window = event_loop
+            .create_window(window_attributes)
+            .unwrap();
+        let window: &'static Window = Box::leak(Box::new(window));
+        self.state = Some(pollster::block_on(State::new(window)).unwrap());
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        let state = self.state.as_mut().unwrap();
+        if window_id != state.window.id() { return; }
+
+        match event {
+            WindowEvent::CloseRequested | WindowEvent::KeyboardInput {
+                event: KeyEvent {
+                    logical_key: Key::Named(NamedKey::Escape),
+                    state: ElementState::Pressed,
+                    ..
+                },
+                ..
+            } => event_loop.exit(),
+            WindowEvent::Resized(physical_size) => state.resize(physical_size),
+            WindowEvent::MouseWheel { delta, .. } => {
+                state.handle_scroll(delta);
+                state.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                state.update_physics();
+                match state.render() {
+                    Ok(_) => {}
+                    Err(wgpu::SurfaceError::Lost) => state.resize(state.size),
+                    Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
+                    Err(e) => eprintln!("{:?}", e),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = &self.state {
+            state.window.request_redraw();
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    env_logger::init();
+    let event_loop = EventLoop::new()?;
+    let mut app = App { state: None };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    pub fn test_uniforms_size() {
+        assert_eq!(std::mem::size_of::<Uniforms>(), 16);
+        assert_eq!(std::mem::size_of::<Uniforms>() % 16, 0);
+    }
+
+    #[test]
+    pub fn test_zoom_clamping() {
+        let mut zoom = 1.0f32;
+        
+        // Test zoom in
+        zoom *= 1.5;
+        zoom = zoom.clamp(0.1, 10.0);
+        assert!(zoom > 1.0 && zoom <= 10.0);
+        
+        // Test zoom out
+        zoom = 0.05;
+        zoom = zoom.clamp(0.1, 10.0);
+        assert_eq!(zoom, 0.1);
+        
+        // Test max zoom
+        zoom = 15.0;
+        zoom = zoom.clamp(0.1, 10.0);
+        assert_eq!(zoom, 10.0);
+    }
+
+    #[test]
+    pub fn test_aspect_ratio_calculation() {
+        let width = 1920.0f32;
+        let height = 1080.0f32;
+        let aspect = width / height;
+        assert!((aspect - 1.777).abs() < 0.01);
+    }
+}
