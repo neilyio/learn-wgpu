@@ -30,44 +30,82 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
 @vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
-    // Create a circle using triangle strip
-    // Even indices are on the outer ring, odd indices at center
-    let pi = 3.14159265359;
-    let segments = 32u;
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    // Create a quad that covers the circle area
+    // UV coordinates from -1 to 1
+    var positions = array<vec2<f32>, 4>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 1.0,  1.0)
+    );
     
-    // Base radius of the dot
-    let base_radius = 0.05;
+    let pos = positions[vertex_index];
+    
+    // Scale the quad to match our desired circle size
+    let base_radius = 0.1;
     let radius = base_radius * uniforms.zoom;
     
-    var pos: vec2<f32>;
+    var clip_pos = vec2<f32>(
+        pos.x * radius / uniforms.aspect_ratio + uniforms.offset_x,
+        pos.y * radius + uniforms.offset_y
+    );
     
-    if (vertex_index % 2u == 0u) {
-        // Outer vertex
-        let segment = vertex_index / 2u;
-        let angle = f32(segment) * 2.0 * pi / f32(segments);
-        pos = vec2<f32>(
-            cos(angle) * radius / uniforms.aspect_ratio,
-            sin(angle) * radius
-        );
-    } else {
-        // Center vertex
-        pos = vec2<f32>(0.0, 0.0);
-    }
-    
-    // Apply pan offset
-    pos.x += uniforms.offset_x;
-    pos.y += uniforms.offset_y;
-    
-    return vec4<f32>(pos, 0.0, 1.0);
+    var output: VertexOutput;
+    output.clip_position = vec4<f32>(clip_pos, 0.0, 1.0);
+    output.uv = pos; // Pass UV coordinates for circle calculation in fragment shader
+    return output;
 }
 "#;
 
 const FRAGMENT_SHADER: &str = r#"
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
 @fragment
-fn fs_main() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.9, 0.3, 0.6, 1.0);
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // Calculate distance from center (UV coords are -1 to 1)
+    // At the center, dist = 0. At the corners, dist = sqrt(2) ≈ 1.414
+    let dist = length(input.uv);
+    
+    // ANTI-ALIASING MAGIC:
+    // fwidth(dist) calculates how fast 'dist' changes between adjacent pixels
+    // This is the screen-space derivative: |dFdx(dist)| + |dFdy(dist)|
+    // 
+    // Near the circle edge:
+    // - If the circle edge crosses through a pixel, fwidth ≈ 1 pixel width
+    // - This automatically adapts to any zoom level or screen resolution
+    // 
+    // For a zoomed-out tiny circle: fwidth is large (edge changes quickly)
+    // For a zoomed-in huge circle: fwidth is small (edge changes slowly)
+    let fw = fwidth(dist);
+    
+    // SMOOTHSTEP creates the smooth transition:
+    // - When dist < (1.0 - fw): fully inside circle, alpha = 1
+    // - When dist > (1.0 + fw): fully outside circle, alpha = 0  
+    // - When (1.0 - fw) < dist < (1.0 + fw): smooth gradient, alpha = 0 to 1
+    //
+    // The transition zone is exactly 2*fw wide (typically ~1-2 pixels)
+    // This creates a perfect anti-aliased edge at any zoom level
+    let alpha = 1.0 - smoothstep(1.0 - fw, 1.0 + fw, dist);
+    
+    // Discard fully transparent pixels for performance
+    // GPU can skip further processing for these fragments
+    if (alpha < 0.001) {
+        discard;
+    }
+    
+    // Circle color with alpha for smooth edges
+    let color = vec3<f32>(0.9, 0.3, 0.6);
+    return vec4<f32>(color, alpha);
 }
 "#;
 
@@ -181,7 +219,7 @@ impl State {
             label: Some("Uniform Bind Group Layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -220,7 +258,7 @@ impl State {
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -435,7 +473,7 @@ impl State {
 
             render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.draw(0..66, 0..1); // 33 segments * 2 vertices to close the circle
+            render_pass.draw(0..4, 0..1); // Draw a quad (4 vertices for triangle strip)
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
