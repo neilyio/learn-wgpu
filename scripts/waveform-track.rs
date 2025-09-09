@@ -446,11 +446,21 @@ struct RenderState {
     mode: f32, // 0.0 = loading, 1.0 = waveform
     sample_count: f32,
     lod_count: f32,
+    scroll_offset: f32,
+    zoom_level: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    // keep std140-ish alignment; pad to 48 bytes total
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+    _pad3: f32,
 }
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let center = vec2<f32>(512.0, 384.0); // Assume 1024x768
+    let vp = vec2<f32>(state.viewport_width, state.viewport_height);
+    let center = vp * 0.5;
 
     if state.mode < 0.5 {
         // Loading mode - pulsing dot
@@ -460,17 +470,25 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.2, 0.4, 0.8, 1.0) * intensity + vec4<f32>(0.1, 0.1, 0.2, 1.0);
     } else {
         // Waveform mode - render actual waveform envelope data
-        let x_norm = position.x / 1024.0;
-        let y_norm = position.y / 768.0;
+        let x_norm = position.x / vp.x;
+        let y_norm = position.y / vp.y;
+
+        // Apply horizontal scrolling and zoom
+        let scroll_normalized = state.scroll_offset / state.sample_count;
+        let x_scrolled = x_norm / state.zoom_level + scroll_normalized;
+        
+        // Check if we're outside the waveform bounds  
+        if x_scrolled < 0.0 || x_scrolled > 1.0 {
+            return vec4<f32>(0.03, 0.03, 0.06, 1.0); // Background color
+        }
 
         // Calculate which LOD bin we're sampling based on screen position
-        // For now, use LOD 0 (finest detail)
-        let samples_per_pixel = state.sample_count / 1024.0;
-        let lod_level = min(floor(log2(samples_per_pixel)), state.lod_count - 1.0);
+        let samples_per_pixel = (state.sample_count / state.zoom_level) / vp.x;
+        let lod_level = min(floor(log2(samples_per_pixel / 8.0)), state.lod_count - 1.0);
 
         // Simple waveform rendering - we'll use the sample count info to create variation
         // This simulates sampling from the actual LOD data
-        let bin_index = x_norm * (state.sample_count / pow(2.0, lod_level)) / 8.0; // 8 is base bin size
+        let bin_index = x_scrolled * (state.sample_count / pow(2.0, lod_level)) / 8.0; // 8 is base bin size
 
         // Sample the waveform data based on screen position
         // Use a more realistic envelope that reflects actual audio characteristics
@@ -520,13 +538,19 @@ pub struct WaveformState {
     // Loading state
     loading_pipeline: wgpu::RenderPipeline,
     loading_bind_group: wgpu::BindGroup,
-    time_buffer: wgpu::Buffer,
+    state_buffer: wgpu::Buffer,
 
     // Data
     signal: Option<Signal>,
     is_loading: bool,
     start_time: std::time::Instant,
     window: &'static Window,
+    
+    // Scrolling state
+    scroll_offset: f32, // Position in samples
+    zoom_level: f32,    // 1.0 = fit to window, >1.0 = zoomed in
+    mouse_pressed: bool,
+    last_mouse_pos: Option<(f32, f32)>,
 }
 
 impl WaveformState {
@@ -579,17 +603,21 @@ impl WaveformState {
         surface.configure(&device, &config);
 
         // Create loading pipeline
-        let (loading_pipeline, loading_bind_group, time_buffer) =
+        let (loading_pipeline, loading_bind_group, state_buffer) =
             Self::create_loading_pipeline(&device, surface_format)?;
 
 
         Ok(Self {
             surface, device, queue, config, size,
-            loading_pipeline, loading_bind_group, time_buffer,
+            loading_pipeline, loading_bind_group, state_buffer,
             signal: None,
             is_loading: true,
             start_time: std::time::Instant::now(),
             window,
+            scroll_offset: 0.0,
+            zoom_level: 1.0,
+            mouse_pressed: false,
+            last_mouse_pos: None,
         })
     }
 
@@ -599,7 +627,8 @@ impl WaveformState {
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Buffer)> {
         let state_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Render State Buffer"),
-            size: 16, // 4 floats * 4 bytes each
+            // 12 f32 = 48 bytes (time,mode,sample_count,lod_count,scroll,zoom,viewport_w,viewport_h,pad,pad,pad,pad)
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -695,6 +724,48 @@ impl WaveformState {
         }
     }
 
+    fn handle_scroll(&mut self, delta: f32) {
+        if let Some(ref signal) = self.signal {
+            let scroll_speed = signal.total_samples as f32 * 0.01 / self.zoom_level;
+            self.scroll_offset += delta * scroll_speed;
+            
+            // Clamp scroll to valid range
+            let max_scroll = signal.total_samples as f32 - (signal.total_samples as f32 / self.zoom_level);
+            self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll.max(0.0));
+        }
+    }
+
+    fn handle_zoom(&mut self, delta: f32, mouse_x: Option<f32>) {
+        if let Some(ref signal) = self.signal {
+            let old_zoom = self.zoom_level;
+            let zoom_factor = 1.0 + delta * 0.1;
+            self.zoom_level = (self.zoom_level * zoom_factor).clamp(0.1, 50.0);
+            
+            // Adjust scroll to zoom around mouse position if provided
+            if let Some(mouse_x) = mouse_x {
+                let mouse_relative = mouse_x / self.size.width as f32;
+                let old_sample_at_mouse = self.scroll_offset + (signal.total_samples as f32 / old_zoom) * mouse_relative;
+                let new_sample_at_mouse = self.scroll_offset + (signal.total_samples as f32 / self.zoom_level) * mouse_relative;
+                self.scroll_offset += old_sample_at_mouse - new_sample_at_mouse;
+                
+                // Clamp scroll after zoom
+                let max_scroll = signal.total_samples as f32 - (signal.total_samples as f32 / self.zoom_level);
+                self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll.max(0.0));
+            }
+        }
+    }
+
+    fn handle_mouse_drag(&mut self, delta_x: f32) {
+        if let Some(ref signal) = self.signal {
+            let drag_speed = (signal.total_samples as f32 / self.zoom_level) / self.size.width as f32;
+            self.scroll_offset -= delta_x * drag_speed;
+            
+            // Clamp scroll to valid range
+            let max_scroll = signal.total_samples as f32 - (signal.total_samples as f32 / self.zoom_level);
+            self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll.max(0.0));
+        }
+    }
+
     fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
         let elapsed = self.start_time.elapsed().as_secs_f32();
 
@@ -706,16 +777,32 @@ impl WaveformState {
             (0.0, 0.0)
         };
 
-        let state_data = [elapsed, mode, sample_count, lod_count];
-        self.queue.write_buffer(&self.time_buffer, 0, bytemuck::cast_slice(&state_data));
+        let vw = self.size.width as f32;
+        let vh = self.size.height as f32;
+        // keep array length = 12 (48 bytes)
+        let state_data = [
+            elapsed,
+            mode,
+            sample_count,
+            lod_count,
+            self.scroll_offset,
+            self.zoom_level,
+            vw,
+            vh,
+            0.0, // pad
+            0.0, // pad
+            0.0, // extra pad (safe for future use)
+            0.0, // extra pad
+        ];
+        self.queue.write_buffer(&self.state_buffer, 0, bytemuck::cast_slice(&state_data));
 
         // Log render state periodically
         if (elapsed * 2.0) as i32 % 5 == 0 && (elapsed * 10.0) as i32 % 10 < 2 {
             if self.is_loading {
                 println!("🔄 Rendering loading state... (elapsed: {:.1}s)", elapsed);
             } else if self.signal.is_some() {
-                println!("🎵 Rendering waveform... (samples: {}, LODs: {}, elapsed: {:.1}s)",
-                        sample_count as u32, lod_count as u32, elapsed);
+                println!("🎵 Rendering waveform... (samples: {}, LODs: {}, scroll: {:.1}, zoom: {:.1}x, elapsed: {:.1}s)",
+                        sample_count as u32, lod_count as u32, self.scroll_offset, self.zoom_level, elapsed);
             }
         }
 
@@ -760,13 +847,14 @@ impl WaveformState {
 
 struct App {
     state: Option<WaveformState>,
+    shift_down: bool,
 }
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         #[allow(unused_mut)]
         let mut window_attributes = Window::default_attributes()
-            .with_title("Waveform Renderer")
+            .with_title("")
             .with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0));
 
         #[cfg(target_os = "macos")]
@@ -824,6 +912,74 @@ impl ApplicationHandler for App {
                     Err(e) => eprintln!("{:?}", e),
                 }
             }
+            WindowEvent::MouseInput { state: button_state, button, .. } => {
+                if button == winit::event::MouseButton::Left {
+                    println!("🖱️ Mouse button event: {:?}", button_state);
+                    state.mouse_pressed = button_state == winit::event::ElementState::Pressed;
+                    if !state.mouse_pressed {
+                        state.last_mouse_pos = None;
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let current_pos = (position.x as f32, position.y as f32);
+                
+                if state.mouse_pressed {
+                    if let Some(last_pos) = state.last_mouse_pos {
+                        let delta_x = current_pos.0 - last_pos.0;
+                        state.handle_mouse_drag(delta_x);
+                    }
+                }
+                state.last_mouse_pos = Some(current_pos);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll_delta = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(delta) => delta.y as f32 * 0.01,
+                };
+                
+                if self.shift_down {
+                    println!("🔍 Shift+Wheel: Zooming by {:.2}", scroll_delta);
+                    state.handle_zoom(scroll_delta, None);
+                } else {
+                    state.handle_scroll(-scroll_delta);
+                }
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.shift_down = mods.state().shift_key();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == winit::event::ElementState::Pressed {
+                    println!("⌨️ Keyboard event: {:?}", event.physical_key);
+                    match event.physical_key {
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::ArrowLeft) => {
+                            println!("⬅️ Scrolling left");
+                            state.handle_scroll(-1.0);
+                        }
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::ArrowRight) => {
+                            println!("➡️ Scrolling right");
+                            state.handle_scroll(1.0);
+                        }
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Equal) |  // '+' key
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::NumpadAdd) => {
+                            println!("🔍 Zooming in");
+                            state.handle_zoom(1.0, None);
+                        }
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Minus) |
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::NumpadSubtract) => {
+                            println!("🔍 Zooming out");
+                            state.handle_zoom(-1.0, None);
+                        }
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Digit0) => {
+                            println!("🔄 Resetting zoom and scroll");
+                            // Reset zoom and scroll
+                            state.zoom_level = 1.0;
+                            state.scroll_offset = 0.0;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -844,6 +1000,7 @@ fn main() -> Result<()> {
 
     let mut app = App {
         state: None,
+        shift_down: false,
     };
     println!("📱 App initialized, entering main loop...");
 
