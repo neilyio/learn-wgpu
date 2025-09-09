@@ -24,6 +24,8 @@ const VERTEX_SHADER: &str = r#"
 struct Uniforms {
     zoom: f32,
     aspect_ratio: f32,
+    offset_x: f32,
+    offset_y: f32,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -54,6 +56,10 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<
         pos = vec2<f32>(0.0, 0.0);
     }
     
+    // Apply pan offset
+    pos.x += uniforms.offset_x;
+    pos.y += uniforms.offset_y;
+    
     return vec4<f32>(pos, 0.0, 1.0);
 }
 "#;
@@ -70,7 +76,8 @@ fn fs_main() -> @location(0) vec4<f32> {
 struct Uniforms {
     zoom: f32,
     aspect_ratio: f32,
-    _padding: [f32; 2],
+    offset_x: f32,
+    offset_y: f32,
 }
 
 struct State {
@@ -85,6 +92,12 @@ struct State {
     uniform_bind_group: wgpu::BindGroup,
     zoom_level: f32,
     zoom_velocity: f32,
+    // Pan state
+    pan_offset: (f32, f32),
+    pan_velocity: (f32, f32),
+    is_dragging: bool,
+    drag_start: Option<(f32, f32)>,
+    drag_start_offset: (f32, f32),
 }
 
 impl State {
@@ -151,7 +164,8 @@ impl State {
         let uniforms = Uniforms {
             zoom: zoom_level,
             aspect_ratio,
-            _padding: [0.0; 2],
+            offset_x: 0.0,
+            offset_y: 0.0,
         };
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -242,6 +256,11 @@ impl State {
             uniform_bind_group,
             zoom_level,
             zoom_velocity: 0.0,
+            pan_offset: (0.0, 0.0),
+            pan_velocity: (0.0, 0.0),
+            is_dragging: false,
+            drag_start: None,
+            drag_start_offset: (0.0, 0.0),
         })
     }
 
@@ -260,7 +279,8 @@ impl State {
         let uniforms = Uniforms {
             zoom: self.zoom_level,
             aspect_ratio,
-            _padding: [0.0; 2],
+            offset_x: self.pan_offset.0,
+            offset_y: self.pan_offset.1,
         };
         self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
     }
@@ -297,26 +317,97 @@ impl State {
         self.update_uniforms();
     }
     
+    fn handle_mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        if button == MouseButton::Left {
+            match state {
+                ElementState::Pressed => {
+                    self.is_dragging = true;
+                    self.drag_start_offset = self.pan_offset;
+                },
+                ElementState::Released => {
+                    self.is_dragging = false;
+                    self.drag_start = None;
+                    
+                    // When released, add minimal initial velocity for smooth transition
+                    // The spring force will handle the return
+                    self.pan_velocity.0 = -self.pan_offset.0 * 0.5;
+                    self.pan_velocity.1 = -self.pan_offset.1 * 0.5;
+                },
+            }
+        }
+    }
+    
+    fn handle_mouse_motion(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
+        let norm_x = (position.x as f32 / self.size.width as f32) * 2.0 - 1.0;
+        let norm_y = -((position.y as f32 / self.size.height as f32) * 2.0 - 1.0);
+        
+        if self.is_dragging {
+            if let Some((start_x, start_y)) = self.drag_start {
+                // Calculate drag delta in normalized coordinates
+                let delta_x = norm_x - start_x;
+                let delta_y = norm_y - start_y;
+                
+                self.pan_offset.0 = self.drag_start_offset.0 + delta_x;
+                self.pan_offset.1 = self.drag_start_offset.1 + delta_y;
+                
+                // Clear velocity while dragging
+                self.pan_velocity = (0.0, 0.0);
+                
+                self.update_uniforms();
+            } else {
+                self.drag_start = Some((norm_x, norm_y));
+            }
+        }
+    }
+    
     fn update_physics(&mut self) {
         const MIN_VELOCITY: f32 = 0.001;
         const ZOOM_FRICTION: f32 = 0.92;
+        const SPRING_STRENGTH: f32 = 0.05;  // Gentler pull back to center
+        const PAN_FRICTION: f32 = 0.75;     // More damping to reduce oscillation
         
-        // Apply inertial scrolling (trackpad momentum)
+        // Apply zoom inertia
         if self.zoom_velocity.abs() > MIN_VELOCITY {
             let zoom_factor = (2.0_f32).powf(self.zoom_velocity);
             self.zoom_level *= zoom_factor;
             self.zoom_level = self.zoom_level.clamp(0.1, 100.0);
             
-            // Apply friction
             self.zoom_velocity *= ZOOM_FRICTION;
             
-            // Stop when velocity is negligible
             if self.zoom_velocity.abs() <= MIN_VELOCITY {
                 self.zoom_velocity = 0.0;
             }
-            
-            self.update_uniforms();
         }
+        
+        // Apply elastic recentering when not dragging
+        if !self.is_dragging {
+            // Spring force pulls back to center
+            let spring_force_x = -self.pan_offset.0 * SPRING_STRENGTH;
+            let spring_force_y = -self.pan_offset.1 * SPRING_STRENGTH;
+            
+            // Update velocity with spring force
+            self.pan_velocity.0 += spring_force_x;
+            self.pan_velocity.1 += spring_force_y;
+            
+            // Apply friction to velocity
+            self.pan_velocity.0 *= PAN_FRICTION;
+            self.pan_velocity.1 *= PAN_FRICTION;
+            
+            // Update position based on velocity
+            self.pan_offset.0 += self.pan_velocity.0;
+            self.pan_offset.1 += self.pan_velocity.1;
+            
+            // Stop when close enough to center and velocity is low
+            let distance = (self.pan_offset.0.powi(2) + self.pan_offset.1.powi(2)).sqrt();
+            let velocity = (self.pan_velocity.0.powi(2) + self.pan_velocity.1.powi(2)).sqrt();
+            
+            if distance < 0.001 && velocity < MIN_VELOCITY {
+                self.pan_offset = (0.0, 0.0);
+                self.pan_velocity = (0.0, 0.0);
+            }
+        }
+        
+        self.update_uniforms();
     }
 
     fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
@@ -391,6 +482,16 @@ impl ApplicationHandler for App {
                 ..
             } => event_loop.exit(),
             WindowEvent::Resized(physical_size) => state.resize(physical_size),
+            WindowEvent::MouseInput { state: button_state, button, .. } => {
+                state.handle_mouse_input(button_state, button);
+                state.window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                state.handle_mouse_motion(position);
+                if state.is_dragging {
+                    state.window.request_redraw();
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 state.handle_scroll(delta);
                 state.window.request_redraw();
