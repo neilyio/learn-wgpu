@@ -172,6 +172,10 @@ const LOD_BASE: usize = 64;          // finest LUT chunk size
 const LOD_FACTOR: usize = 4;          // 64 -> 256 -> 1024 -> 4096 ...
 const LOD_MAX_LEVELS: usize = 8;      // enough to cover very long clips
 
+/// Paging knobs (tune for your I/O pattern)
+const PCM_PAGE_SAMPLES: usize = 64 * 1024; // samples per PCM page (~128 KB per page for i16)
+const PCM_CACHE_PAGES: usize = 48;         // ~6 MB per channel working set by default
+
 #[derive(Clone, Copy, Debug)]
 struct SoundPos {
     block_idx: usize,
@@ -277,25 +281,18 @@ impl PagedI16 {
 #[derive(Clone)]
 enum SliceI16 {
     Owned(Vec<i16>),
-    Mapped { map: Arc<memmap2::Mmap>, byte_offset: usize, len: usize },
     Paged { inner: Arc<PagedI16> },
 }
 impl SliceI16 {
     fn len(&self) -> usize {
         match self {
             SliceI16::Owned(v) => v.len(),
-            SliceI16::Mapped { len, .. } => *len,
             SliceI16::Paged { inner } => inner.len,
         }
     }
     fn get(&self, idx: usize) -> i16 {
         match self {
             SliceI16::Owned(v) => *v.get(idx).unwrap_or(&0),
-            SliceI16::Mapped { map, byte_offset, len } => unsafe {
-                if idx >= *len { return 0; }
-                let ptr = (map.as_ptr().add(*byte_offset)) as *const i16;
-                *ptr.add(idx)
-            },
             SliceI16::Paged { inner } => inner.get(idx),
         }
     }
@@ -308,16 +305,12 @@ impl SliceI16 {
     fn as_slice(&self) -> &[i16] {
         match self {
             SliceI16::Owned(v) => v.as_slice(),
-            SliceI16::Mapped { map, byte_offset, len } => unsafe {
-                std::slice::from_raw_parts((map.as_ptr().add(*byte_offset)) as *const i16, *len)
-            },
             SliceI16::Paged { .. } => panic!("Paged storage does not expose a full contiguous slice"),
         }
     }
     fn as_mut_slice(&mut self) -> Option<&mut [i16]> {
         match self {
             SliceI16::Owned(v) => Some(v.as_mut_slice()),
-            SliceI16::Mapped { .. } => None,
             SliceI16::Paged { .. } => None,
         }
     }
@@ -698,98 +691,109 @@ impl Sound {
             return Err(anyhow!("Only mono or stereo files supported"));
         }
 
-        let interleaved: Vec<i16> = r.samples::<i16>().map(|s| s.unwrap_or(0)).collect();
-        // Split into channel vectors
-        let frames = interleaved.len() / channels;
-
         let mut sound = Sound::new();
         sound.num_channels = channels;
         sound.sample_rate = spec.sample_rate;
         sound.filename = path.to_string();
         sound.channels = (0..channels).map(|_| SoundChannel { blocks: vec![] }).collect();
 
+        // One "current" block per channel we fill as we stream
+        let mut cur_blocks: Vec<SampleBlock> = (0..channels).map(|_| SampleBlock::new()).collect();
+        let mut cur_lens:   Vec<usize>      = vec![0; channels];
+        let mut ch_idx = 0usize;
+
+        for s in r.samples::<i16>() {
+            let v = s.unwrap_or(0);
+            let blk = &mut cur_blocks[ch_idx];
+            let len = &mut cur_lens[ch_idx];
+            if *len >= SampleBlock::MAX_SAMPLES {
+                // finalize block
+                blk.len = *len;
+                blk.recalc_luts();
+                sound.channels[ch_idx].blocks.push(std::mem::replace(blk, SampleBlock::new()));
+                *len = 0;
+            }
+            blk.sample_set(*len, v);
+            *len += 1;
+            ch_idx = (ch_idx + 1) % channels; // de-interleave on the fly
+        }
+        // flush tails
         for ch in 0..channels {
-            let mut cursor = 0usize;
-            while cursor < frames {
-                let mut block = SampleBlock::new();
-                let mut count = 0usize;
-                while count < SampleBlock::MAX_SAMPLES && cursor + count < frames {
-                    let s = interleaved[(cursor + count) * channels + ch];
-                    block.sample_set(count, s);
-                    count += 1;
-                }
-                block.len = count;
-                block.recalc_luts();
-                sound.channels[ch].blocks.push(block);
-                cursor += count;
+            if cur_lens[ch] > 0 {
+                cur_blocks[ch].len = cur_lens[ch];
+                cur_blocks[ch].recalc_luts();
+                sound.channels[ch].blocks.push(std::mem::replace(&mut cur_blocks[ch], SampleBlock::new()));
             }
         }
-        // Try persist+map cache (PCM + LUT pyramid). Fall back to RAM if fails.
+
+        // Write cache and remap to paged/mapped slices
         sound.persist_and_mmap_cache_for_file(Path::new(path)).unwrap_or(());
+        sound.debug_assert_no_owned();
         Ok(sound)
     }
     
     /// Load MP3 data and convert to 16-bit PCM WAV-like format
     fn load_mp3(mp3_data: &[u8]) -> Result<Self> {
         let mut decoder = minimp3::Decoder::new(mp3_data);
-        let mut all_samples = Vec::new();
-        let mut sample_rate = 44100; // Default
-        let mut channels = 1;
+        let mut sound = Sound::new();
 
-        // Decode all frames
+        // We support mono/stereo output; ignore >2 channels
+        sound.num_channels = 0; // fill on first frame
+        sound.filename = "mp3_audio".to_string();
+        sound.channels = vec![];
+
+        // One active block per output channel
+        let mut cur_blocks: Vec<SampleBlock> = vec![];
+        let mut cur_lens:   Vec<usize>      = vec![];
+
         loop {
             match decoder.next_frame() {
                 Ok(minimp3::Frame { data, sample_rate: sr, channels: ch, .. }) => {
-                    sample_rate = sr as u32;
-                    channels = ch;
-                    all_samples.extend_from_slice(&data);
+                    let sample_rate = sr as u32;
+                    let src_channels = ch as usize;
+                    let out_channels = src_channels.min(2);
+                    if sound.num_channels == 0 {
+                        sound.num_channels = out_channels;
+                        sound.sample_rate = sample_rate;
+                        sound.channels = (0..out_channels).map(|_| SoundChannel { blocks: vec![] }).collect();
+                        cur_blocks = (0..out_channels).map(|_| SampleBlock::new()).collect();
+                        cur_lens   = vec![0; out_channels];
+                    }
+                    // data is interleaved i16
+                    for f in 0..(data.len() / src_channels) {
+                        for ch_o in 0..out_channels {
+                            let v = data[f * src_channels + ch_o];
+                            if cur_lens[ch_o] >= SampleBlock::MAX_SAMPLES {
+                                cur_blocks[ch_o].len = cur_lens[ch_o];
+                                cur_blocks[ch_o].recalc_luts();
+                                sound.channels[ch_o].blocks.push(std::mem::replace(&mut cur_blocks[ch_o], SampleBlock::new()));
+                                cur_lens[ch_o] = 0;
+                            }
+                            cur_blocks[ch_o].sample_set(cur_lens[ch_o], v);
+                            cur_lens[ch_o] += 1;
+                        }
+                    }
                 }
                 Err(minimp3::Error::Eof) => break,
                 Err(e) => return Err(anyhow!("MP3 decode error: {:?}", e)),
             }
         }
-
-        if all_samples.is_empty() {
+        if sound.num_channels == 0 {
             return Err(anyhow!("No audio data found in MP3"));
         }
-
-        // Convert to Sound structure
-        let frames = all_samples.len() / channels;
-        let mut sound = Sound::new();
-        sound.num_channels = channels.min(2); // Support only mono/stereo
-        sound.sample_rate = sample_rate;
-        sound.filename = "mp3_audio".to_string();
-        sound.channels = (0..sound.num_channels).map(|_| SoundChannel { blocks: vec![] }).collect();
-
-        // If we have more than 2 channels, just take the first 2
-        let channels_to_use = channels.min(2);
-        
-        for ch in 0..channels_to_use {
-            let mut cursor = 0usize;
-            while cursor < frames {
-                let mut block = SampleBlock::new();
-                let mut count = 0usize;
-                while count < SampleBlock::MAX_SAMPLES && cursor + count < frames {
-                    let sample_idx = (cursor + count) * channels + ch;
-                    let s = if sample_idx < all_samples.len() {
-                        all_samples[sample_idx]
-                    } else {
-                        0
-                    };
-                    block.sample_set(count, s);
-                    count += 1;
-                }
-                block.len = count;
-                block.recalc_luts();
-                sound.channels[ch].blocks.push(block);
-                cursor += count;
+        // flush tails
+        for ch in 0..sound.num_channels {
+            if cur_lens[ch] > 0 {
+                cur_blocks[ch].len = cur_lens[ch];
+                cur_blocks[ch].recalc_luts();
+                sound.channels[ch].blocks.push(std::mem::replace(&mut cur_blocks[ch], SampleBlock::new()));
             }
         }
-
-        // Cache to a temp file named after 'mp3_audio'
+        // Cache to a temp file (same as before)
         let mut cache_path = std::env::temp_dir();
         cache_path.push("mp3_audio.swcache");
         sound.persist_and_mmap_cache_for_file(&cache_path).unwrap_or(());
+        sound.debug_assert_no_owned();
         Ok(sound)
     }
 
@@ -845,8 +849,8 @@ impl Sound {
                     let items = lvl.mins.len() as u32;
                     f.write_all(&stride.to_le_bytes())?;
                     f.write_all(&items.to_le_bytes())?;
-                    f.write_all(bytemuck::cast_slice(match &lvl.mins { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Mapped{..}=>lvl.mins.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
-                    f.write_all(bytemuck::cast_slice(match &lvl.maxs { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Mapped{..}=>lvl.maxs.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
+                    f.write_all(bytemuck::cast_slice(match &lvl.mins { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
+                    f.write_all(bytemuck::cast_slice(match &lvl.maxs { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
                 }
             }
         }
@@ -933,8 +937,21 @@ impl Sound {
                     };
                     luts.push(LutLevelSlice { stride, mins: mins_paged, maxs: maxs_paged });
                 }
+                // Page PCM as well (not just LUTs) to bound residency deterministically
+                let pcm_paged = SliceI16::Paged {
+                    inner: Arc::new(PagedI16::new(
+                        Box::new(MmapPageProvider {
+                            map: map.clone(),
+                            byte_offset: pcm_off,
+                            len,
+                        }),
+                        len,
+                        PCM_PAGE_SAMPLES,
+                        PCM_CACHE_PAGES,
+                    )),
+                };
                 mapped_blocks.push(SampleBlock {
-                    samples: SliceI16::Mapped { map: map.clone(), byte_offset: pcm_off, len },
+                    samples: pcm_paged,
                     len,
                     luts,
                 });
@@ -942,6 +959,24 @@ impl Sound {
             self.channels[ch].blocks = mapped_blocks;
         }
         Ok(())
+    }
+
+    fn debug_assert_no_owned(&self) {
+        for (ci, ch) in self.channels.iter().enumerate() {
+            for (bi, b) in ch.blocks.iter().enumerate() {
+                match &b.samples {
+                    SliceI16::Owned(_) => {
+                        warn!("Block {}/{} still Owned PCM (should be Paged/Mapped)", ci, bi);
+                    }
+                    _ => {}
+                }
+                for (li, lvl) in b.luts.iter().enumerate() {
+                    if matches!(lvl.mins, SliceI16::Owned(_)) || matches!(lvl.maxs, SliceI16::Owned(_)) {
+                        warn!("LUT {}/{} level {} still Owned (should be Paged)", ci, bi, li);
+                    }
+                }
+            }
+        }
     }
 }
 
