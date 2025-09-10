@@ -365,6 +365,29 @@ impl SoundChannel {
         self.blocks.iter().map(|b| b.len).sum()
     }
 
+    /// Get absolute sample (0..total_len-1) across blocks.
+    #[inline]
+    fn get_abs_sample(&self, abs_idx: usize) -> i16 {
+        let pos = self.get_sound_pos_from_sample_idx(abs_idx as i64);
+        if pos.block_idx >= self.blocks.len() { return 0; }
+        self.blocks[pos.block_idx].samples.get(pos.sample_idx)
+    }
+
+    /// Linear interpolation at fractional sample index.
+    /// Returns a float in i16 range for sub-sample evaluation.
+    #[inline]
+    fn sample_linear_at(&self, s: f64) -> f64 {
+        let total = self.get_length().saturating_sub(1);
+        if total == 0 { return 0.0; }
+        let s_clamped = s.clamp(0.0, total as f64);
+        let i0 = s_clamped.floor() as isize;
+        let i1 = (i0 + 1).min(total as isize);
+        let t  = (s_clamped - (i0 as f64)) as f64;
+        let v0 = self.get_abs_sample(i0 as usize) as f64;
+        let v1 = self.get_abs_sample(i1 as usize) as f64;
+        v0 * (1.0 - t) + v1 * t
+    }
+
 
 
     /// Choose an LOD level for the given window (samples in this pixel).
@@ -502,13 +525,45 @@ impl SoundChannel {
     /// Port of CalcDisplayData
     fn calc_display_data(
         &self,
-        start_sample_idx: i64,
+        start_sample_idx_f: f64,          // allow fractional offset
         mins: &mut [i16],
         maxes: &mut [i16],
         width_in_pixels: usize,
         samples_per_pixel: f64,
     ) {
-        let mut pos = self.get_sound_pos_from_sample_idx(start_sample_idx);
+        // Sub-sample continuous path: treat each pixel as a tiny interval.
+        if samples_per_pixel < 1.0 {
+            for x in 0..width_in_pixels {
+                let s0 = start_sample_idx_f + (x as f64) * samples_per_pixel;
+                let s1 = s0 + samples_per_pixel;
+                let y0 = self.sample_linear_at(s0);
+                let y1 = self.sample_linear_at(s1);
+                let (mnf, mxf) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                // convert to i16, clamped
+                let mn = mnf.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                let mx = mxf.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                // Join with previous to avoid gaps (same logic as original)
+                if x > 0 {
+                    if mn > maxes[x - 1] {
+                        mins[x] = maxes[x - 1] + 1;
+                        maxes[x] = mx;
+                    } else if mx < mins[x - 1] {
+                        maxes[x] = mins[x - 1] - 1;
+                        mins[x] = mn;
+                    } else {
+                        mins[x] = mn;
+                        maxes[x] = mx;
+                    }
+                } else {
+                    mins[x] = mn;
+                    maxes[x] = mx;
+                }
+            }
+            return;
+        }
+
+        // Original ≥1 spp path (uses LUTs), starting from integral floor.
+        let mut pos = self.get_sound_pos_from_sample_idx(start_sample_idx_f.floor() as i64);
         let width_err_per_px = samples_per_pixel - samples_per_pixel.floor();
         let mut err = 0.0_f64;
 
@@ -2123,7 +2178,7 @@ impl ApplicationHandler for App {
                             self.widget.display_maxes = vec![0; width];
                         }
                         ch.calc_display_data(
-                            self.widget.h_offset as i64,
+                            self.widget.h_offset,
                             &mut self.widget.display_mins,
                             &mut self.widget.display_maxes,
                             width,
