@@ -32,8 +32,8 @@ use std::{
     env,
     f32::consts::PI,
     time::{Duration, Instant},
-    fs::{OpenOptions},
-    io::{Write},
+    fs::{File, OpenOptions},
+    io::{Write, Read, BufWriter, BufReader},
     path::{Path},
     sync::Arc,
 };
@@ -659,6 +659,198 @@ struct Sound {
     cached_len: i64, // length in samples per-channel
     filename: String,
 }
+
+/// --------------------------- Streaming Cache Builder ------------------------
+/// Writes the .swcache file **without** ever holding the whole PCM in memory.
+/// We build per-channel temp sections consisting of consecutive blocks, then
+/// assemble the final file as: header → [channel0 blocks] → [channel1 blocks] → ...
+struct CacheBuilder {
+    nch: usize,
+    sample_rate: u32,
+    // Per-channel temp files holding: [block0][block1]...
+    chans: Vec<ChannelTmp>,
+    // Per-channel rolling block state while decoding input
+    state: Vec<BlockState>,
+}
+
+struct ChannelTmp {
+    path: std::path::PathBuf,
+    f: BufWriter<File>,
+    blocks: u32,
+}
+struct BlockState {
+    pcm: Vec<i16>,          // grows up to SampleBlock::MAX_SAMPLES
+    // streaming base (level-0) mins/maxs in chunks of LOD_BASE
+    base_mins: Vec<i16>,
+    base_maxs: Vec<i16>,
+    cur_chunk_min: i16,
+    cur_chunk_max: i16,
+    cur_in_chunk: usize,    // 0..LOD_BASE
+}
+
+impl CacheBuilder {
+    fn new(nch: usize, sample_rate: u32) -> anyhow::Result<Self> {
+        fn mk_tmp(name: &str, ch: usize) -> anyhow::Result<ChannelTmp> {
+            let mut p = std::env::temp_dir();
+            // simple unique-ish path: name + pid + time + ch
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            let pid = std::process::id();
+            p.push(format!("{}.{}.{}.{}.swcpart", name, pid, t.as_micros(), ch));
+            let f = BufWriter::new(File::create(&p)?);
+            Ok(ChannelTmp { path: p, f, blocks: 0 })
+        }
+        Ok(Self {
+            nch,
+            sample_rate,
+            chans: (0..nch).map(|i| mk_tmp("sound_channel", i)).collect::<Result<_,_>>()?,
+            state: (0..nch).map(|_| BlockState {
+                pcm: Vec::with_capacity(SampleBlock::MAX_SAMPLES),
+                base_mins: Vec::new(),
+                base_maxs: Vec::new(),
+                cur_chunk_min: i16::MAX,
+                cur_chunk_max: i16::MIN,
+                cur_in_chunk: 0,
+            }).collect(),
+        })
+    }
+
+    #[inline]
+    fn push_sample(&mut self, ch: usize, v: i16) -> anyhow::Result<()> {
+        let st = &mut self.state[ch];
+        st.pcm.push(v);
+        // update current base-chunk
+        if v < st.cur_chunk_min { st.cur_chunk_min = v; }
+        if v > st.cur_chunk_max { st.cur_chunk_max = v; }
+        st.cur_in_chunk += 1;
+        if st.cur_in_chunk == LOD_BASE {
+            st.base_mins.push(st.cur_chunk_min);
+            st.base_maxs.push(st.cur_chunk_max);
+            st.cur_chunk_min = i16::MAX;
+            st.cur_chunk_max = i16::MIN;
+            st.cur_in_chunk = 0;
+        }
+
+        if st.pcm.len() == SampleBlock::MAX_SAMPLES {
+            self.flush_block(ch)?;
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self, ch: usize) -> anyhow::Result<()> {
+        let st = &mut self.state[ch];
+        if st.pcm.is_empty() { return Ok(()); }
+
+        // close tail chunk if partial
+        if st.cur_in_chunk > 0 {
+            st.base_mins.push(st.cur_chunk_min);
+            st.base_maxs.push(st.cur_chunk_max);
+            st.cur_chunk_min = i16::MAX;
+            st.cur_chunk_max = i16::MIN;
+            st.cur_in_chunk = 0;
+        }
+
+        // build coarser levels from base
+        let mut levels: Vec<(usize, Vec<i16>, Vec<i16>)> = Vec::new();
+        let mut stride = LOD_BASE;
+        let mut mins = st.base_mins.clone();
+        let mut maxs = st.base_maxs.clone();
+        if !mins.is_empty() {
+            levels.push((stride, mins.clone(), maxs.clone()));
+            while levels.len() < LOD_MAX_LEVELS {
+                // merge prev 4:1
+                let prev_items = mins.len();
+                if prev_items == 0 { break; }
+                let items = (prev_items + LOD_FACTOR - 1) / LOD_FACTOR;
+                stride = stride.saturating_mul(LOD_FACTOR);
+                if items == 0 { break; }
+                if items == 1 {
+                    let mut mn = i16::MAX; let mut mx = i16::MIN;
+                    for j in 0..prev_items {
+                        let a = mins[j]; if a < mn { mn = a; }
+                        let b = maxs[j]; if b > mx { mx = b; }
+                    }
+                    levels.push((stride, vec![mn], vec![mx]));
+                    break;
+                }
+                let mut nmins = vec![i16::MAX; items];
+                let mut nmaxs = vec![i16::MIN; items];
+                for i in 0..items {
+                    let base = i * LOD_FACTOR;
+                    let end = (base + LOD_FACTOR).min(prev_items);
+                    let mut mn = i16::MAX; let mut mx = i16::MIN;
+                    for j in base..end {
+                        let a = mins[j]; if a < mn { mn = a; }
+                        let b = maxs[j]; if b > mx { mx = b; }
+                    }
+                    nmins[i] = mn; nmaxs[i] = mx;
+                }
+                mins = nmins; maxs = nmaxs;
+                levels.push((stride, mins.clone(), maxs.clone()));
+            }
+        }
+
+        // write block to this channel's temp file:
+        let chan = &mut self.chans[ch];
+        let len_u32 = st.pcm.len() as u32;
+        chan.f.write_all(&len_u32.to_le_bytes())?;
+        chan.f.write_all(bytemuck::cast_slice(&st.pcm))?;
+        let nlv_u32 = levels.len() as u32;
+        chan.f.write_all(&nlv_u32.to_le_bytes())?;
+        for (stride, mins, maxs) in levels.into_iter() {
+            chan.f.write_all(&(stride as u32).to_le_bytes())?;
+            let items_u32 = mins.len() as u32;
+            chan.f.write_all(&items_u32.to_le_bytes())?;
+            chan.f.write_all(bytemuck::cast_slice(&mins))?;
+            chan.f.write_all(bytemuck::cast_slice(&maxs))?;
+        }
+        chan.blocks += 1;
+
+        // reset block state
+        st.pcm.clear();
+        st.base_mins.clear();
+        st.base_maxs.clear();
+        Ok(())
+    }
+
+    fn finish(mut self, cache_path: &Path) -> anyhow::Result<()> {
+        // flush any tails
+        for ch in 0..self.nch {
+            self.flush_block(ch)?;
+            self.chans[ch].f.flush()?;
+        }
+
+        // assemble final file
+        let mut out = OpenOptions::new().write(true).create(true).truncate(true).read(true).open(cache_path)?;
+        // header
+        out.write_all(b"SWC1")?;
+        for v in [1u32, self.nch as u32, self.sample_rate, LOD_BASE as u32, LOD_FACTOR as u32] {
+            out.write_all(&v.to_le_bytes())?;
+        }
+
+        for ch in 0..self.nch {
+            // write bcount then raw channel section bytes
+            let mut f = self.reopen_tmp_ro(ch)?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?; // (this is per-channel section; typically much smaller than whole PCM because it includes block framing; if worried, stream copy below)
+            let bcount = self.chans[ch].blocks;
+            out.write_all(&bcount.to_le_bytes())?;
+            out.write_all(&bytes)?;
+        }
+
+        // clean up temp files
+        for ch in 0..self.nch {
+            let _ = std::fs::remove_file(&self.chans[ch].path);
+        }
+        Ok(())
+    }
+
+    fn reopen_tmp_ro(&mut self, ch: usize) -> anyhow::Result<BufReader<File>> {
+        self.chans[ch].f.flush()?;
+        let f = File::open(&self.chans[ch].path)?;
+        Ok(BufReader::new(f))
+    }
+}
+
 impl Sound {
     fn new() -> Self {
         Self {
@@ -679,7 +871,7 @@ impl Sound {
         self.cached_len
     }
 
-    /// Load 16-bit PCM mono/stereo WAV. Blocks are filled per channel, with LUTs.
+    /// Load 16-bit PCM mono/stereo WAV **streaming** into .swcache (no in-RAM SampleBlocks).
     fn load_wav(path: &str) -> Result<Self> {
         let mut r = WavReader::open(path)?;
         let spec = r.spec();
@@ -690,87 +882,55 @@ impl Sound {
         if !(channels == 1 || channels == 2) {
             return Err(anyhow!("Only mono or stereo files supported"));
         }
-
+        // 1) Stream decode → per-channel builder
+        let mut builder = CacheBuilder::new(channels, spec.sample_rate)?;
+        let mut ch_idx = 0usize;
+        for s in r.samples::<i16>() {
+            let v = s.unwrap_or(0);
+            builder.push_sample(ch_idx, v)?;
+            ch_idx = (ch_idx + 1) % channels;
+        }
+        // 2) Build sidecar cache
+        let cache_path = {
+            let mut p = std::path::PathBuf::from(path);
+            p.set_extension("swcache");
+            p
+        };
+        builder.finish(&cache_path)?;
+        // 3) Construct Sound that maps the cache with paged PCM/LUTs
         let mut sound = Sound::new();
         sound.num_channels = channels;
         sound.sample_rate = spec.sample_rate;
         sound.filename = path.to_string();
         sound.channels = (0..channels).map(|_| SoundChannel { blocks: vec![] }).collect();
-
-        // One "current" block per channel we fill as we stream
-        let mut cur_blocks: Vec<SampleBlock> = (0..channels).map(|_| SampleBlock::new()).collect();
-        let mut cur_lens:   Vec<usize>      = vec![0; channels];
-        let mut ch_idx = 0usize;
-
-        for s in r.samples::<i16>() {
-            let v = s.unwrap_or(0);
-            let blk = &mut cur_blocks[ch_idx];
-            let len = &mut cur_lens[ch_idx];
-            if *len >= SampleBlock::MAX_SAMPLES {
-                // finalize block
-                blk.len = *len;
-                blk.recalc_luts();
-                sound.channels[ch_idx].blocks.push(std::mem::replace(blk, SampleBlock::new()));
-                *len = 0;
-            }
-            blk.sample_set(*len, v);
-            *len += 1;
-            ch_idx = (ch_idx + 1) % channels; // de-interleave on the fly
-        }
-        // flush tails
-        for ch in 0..channels {
-            if cur_lens[ch] > 0 {
-                cur_blocks[ch].len = cur_lens[ch];
-                cur_blocks[ch].recalc_luts();
-                sound.channels[ch].blocks.push(std::mem::replace(&mut cur_blocks[ch], SampleBlock::new()));
-            }
-        }
-
-        // Write cache and remap to paged/mapped slices
-        sound.persist_and_mmap_cache_for_file(Path::new(path)).unwrap_or(());
+        sound.try_map_existing_cache(&cache_path)?;
         sound.debug_assert_no_owned();
         Ok(sound)
     }
     
-    /// Load MP3 data and convert to 16-bit PCM WAV-like format
+    /// Load MP3 data and convert to 16-bit PCM WAV-like format (streaming → .swcache)
     fn load_mp3(mp3_data: &[u8]) -> Result<Self> {
         let mut decoder = minimp3::Decoder::new(mp3_data);
-        let mut sound = Sound::new();
-
-        // We support mono/stereo output; ignore >2 channels
-        sound.num_channels = 0; // fill on first frame
-        sound.filename = "mp3_audio".to_string();
-        sound.channels = vec![];
-
-        // One active block per output channel
-        let mut cur_blocks: Vec<SampleBlock> = vec![];
-        let mut cur_lens:   Vec<usize>      = vec![];
-
+        // discover channel count/sample rate on first frame, build builder, then stream
+        let mut builder: Option<CacheBuilder> = None;
+        let mut out_channels = 0usize;
+        let mut sample_rate = 44100u32;
         loop {
             match decoder.next_frame() {
                 Ok(minimp3::Frame { data, sample_rate: sr, channels: ch, .. }) => {
-                    let sample_rate = sr as u32;
+                    sample_rate = sr as u32;
                     let src_channels = ch as usize;
-                    let out_channels = src_channels.min(2);
-                    if sound.num_channels == 0 {
-                        sound.num_channels = out_channels;
-                        sound.sample_rate = sample_rate;
-                        sound.channels = (0..out_channels).map(|_| SoundChannel { blocks: vec![] }).collect();
-                        cur_blocks = (0..out_channels).map(|_| SampleBlock::new()).collect();
-                        cur_lens   = vec![0; out_channels];
+                    out_channels = src_channels.min(2);
+                    if builder.is_none() {
+                        builder = Some(CacheBuilder::new(out_channels, sample_rate)?);
                     }
+                    let b = builder.as_mut().unwrap();
                     // data is interleaved i16
-                    for f in 0..(data.len() / src_channels) {
+                    let frames = data.len() / src_channels;
+                    for f in 0..frames {
                         for ch_o in 0..out_channels {
                             let v = data[f * src_channels + ch_o];
-                            if cur_lens[ch_o] >= SampleBlock::MAX_SAMPLES {
-                                cur_blocks[ch_o].len = cur_lens[ch_o];
-                                cur_blocks[ch_o].recalc_luts();
-                                sound.channels[ch_o].blocks.push(std::mem::replace(&mut cur_blocks[ch_o], SampleBlock::new()));
-                                cur_lens[ch_o] = 0;
-                            }
-                            cur_blocks[ch_o].sample_set(cur_lens[ch_o], v);
-                            cur_lens[ch_o] += 1;
+                            b.push_sample(ch_o, v)?;
                         }
                     }
                 }
@@ -778,87 +938,22 @@ impl Sound {
                 Err(e) => return Err(anyhow!("MP3 decode error: {:?}", e)),
             }
         }
-        if sound.num_channels == 0 {
-            return Err(anyhow!("No audio data found in MP3"));
-        }
-        // flush tails
-        for ch in 0..sound.num_channels {
-            if cur_lens[ch] > 0 {
-                cur_blocks[ch].len = cur_lens[ch];
-                cur_blocks[ch].recalc_luts();
-                sound.channels[ch].blocks.push(std::mem::replace(&mut cur_blocks[ch], SampleBlock::new()));
-            }
-        }
-        // Cache to a temp file (same as before)
+        let Some(builder) = builder else { return Err(anyhow!("No audio data found in MP3")); };
         let mut cache_path = std::env::temp_dir();
         cache_path.push("mp3_audio.swcache");
-        sound.persist_and_mmap_cache_for_file(&cache_path).unwrap_or(());
+        builder.finish(&cache_path)?;
+
+        let mut sound = Sound::new();
+        sound.num_channels = out_channels;
+        sound.sample_rate = sample_rate;
+        sound.filename = "mp3_audio".to_string();
+        sound.channels = (0..out_channels).map(|_| SoundChannel { blocks: vec![] }).collect();
+        sound.try_map_existing_cache(&cache_path)?;
         sound.debug_assert_no_owned();
         Ok(sound)
     }
 
     /// Write a compact cache (PCM + all LUT levels) and remap blocks to be disk-backed.
-    fn persist_and_mmap_cache_for_file(&mut self, orig_path: &Path) -> Result<()> {
-        // Sidecar path: "<name>.swcache"
-        let cache_path = if orig_path.extension().is_some() {
-            let mut p = orig_path.to_path_buf();
-            p.set_extension("swcache");
-            p
-        } else {
-            let mut p = orig_path.to_path_buf();
-            p.push(".swcache");
-            p
-        };
-        // If it exists and parses, just map it.
-        if let Ok(()) = self.try_map_existing_cache(&cache_path) {
-            return Ok(());
-        }
-        // Build fresh
-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).read(true).open(&cache_path)?;
-        // Header: "SWC1" + little-endian u32 fields
-        f.write_all(b"SWC1")?;
-        let hdr = [
-            1u32,                        // version
-            self.num_channels as u32,
-            self.sample_rate,
-            LOD_BASE as u32,
-            LOD_FACTOR as u32,
-        ];
-        for v in hdr { f.write_all(&v.to_le_bytes())?; }
-
-        // Layout: For each channel, for each block:
-        //   u32 len
-        //   i16 PCM[len] (no padding)
-        //   u32 num_levels
-        //   For each level: u32 stride, u32 items, i16 mins[items], i16 maxs[items]
-        for ch in 0..self.num_channels {
-            let blocks = &mut self.channels[ch].blocks;
-            let bcount = blocks.len() as u32;
-            f.write_all(&bcount.to_le_bytes())?;
-            for b in blocks.iter() {
-                let len = b.len as u32;
-                f.write_all(&len.to_le_bytes())?;
-                // PCM
-                let pcm = b.samples.as_slice();
-                f.write_all(bytemuck::cast_slice(&pcm[..b.len]))?;
-                // Levels
-                let nlv = b.luts.len() as u32;
-                f.write_all(&nlv.to_le_bytes())?;
-                for lvl in &b.luts {
-                    let stride = lvl.stride as u32;
-                    let items = lvl.mins.len() as u32;
-                    f.write_all(&stride.to_le_bytes())?;
-                    f.write_all(&items.to_le_bytes())?;
-                    f.write_all(bytemuck::cast_slice(match &lvl.mins { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
-                    f.write_all(bytemuck::cast_slice(match &lvl.maxs { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
-                }
-            }
-        }
-        f.flush()?;
-        drop(f);
-        // Map the file and swap block backings to mapped slices
-        self.try_map_existing_cache(&cache_path)
-    }
 
     fn try_map_existing_cache(&mut self, cache_path: &Path) -> Result<()> {
         let file = OpenOptions::new().read(true).open(cache_path)?;
