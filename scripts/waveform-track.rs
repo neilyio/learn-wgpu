@@ -18,8 +18,9 @@
    Single-file, rust-script runnable port of the SoundWidget waveform renderer.
 
    - Data model mirrors the original C++: SampleBlock with LUTs, SoundChannel, Sound.
-   - Rendering path: CPU raster into RGBA8 buffer (PutPix/HLine/VLine/RectFill) then upload
-     to wgpu texture each frame and draw a fullscreen textured triangle.
+   - Rendering path (GPU-first, WebGL2-safe): upload per-pixel vertical spans (yMinPx,yMaxPx)
+     as a per-instance **vertex buffer** (not a storage buffer) and draw instanced quads.
+     Overlays (selection, midlines, marker) are tiny rect draws.
    - Interaction & physics: target zoom/offset with damping, selection,
      playback marker smoothing ("m_playbackPos"), and zoom anchoring correction.
 
@@ -42,7 +43,6 @@ use anyhow::{anyhow, Result};
 use bytemuck::{Pod, Zeroable};
 use hound::{SampleFormat, WavReader};
 use log::*;
-// use wgpu::util::DeviceExt; // not used
 use memmap2::MmapOptions;
 use winit::{
     application::ApplicationHandler,
@@ -53,114 +53,12 @@ use winit::{
     window::Window,
 };
 
-/// --------------------------- Utility / Colour -----------------------------
-
-#[derive(Clone, Copy, Debug, Default)]
-struct Colour {
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
-}
-fn colour(r: u8, g: u8, b: u8) -> Colour {
-    Colour { r, g, b, a: 255 }
-}
-fn colour_a(r: u8, g: u8, b: u8, a: u8) -> Colour {
-    Colour { r, g, b, a }
-}
-
-/// Alpha blend src over dst (premultiplied-style using u8 math)
-fn blend(dst: &mut [u8], idx: usize, c: Colour) {
-    let sr = c.r as u16;
-    let sg = c.g as u16;
-    let sb = c.b as u16;
-    let sa = c.a as u16;
-
-    let dr = dst[idx] as u16;
-    let dg = dst[idx + 1] as u16;
-    let db = dst[idx + 2] as u16;
-    let da = dst[idx + 3] as u16;
-
-    // Straight alpha over operator: out = s + d*(1-a)
-    let inv = 255 - c.a as u16;
-    let or = (sr * sa + dr * inv) / 255;
-    let og = (sg * sa + dg * inv) / 255;
-    let ob = (sb * sa + db * inv) / 255;
-    let oa = (sa + da * inv / 255).min(255);
-
-    dst[idx] = or as u8;
-    dst[idx + 1] = og as u8;
-    dst[idx + 2] = ob as u8;
-    dst[idx + 3] = oa as u8;
-}
-
-/// --------------------------- CPU Bitmap -----------------------------------
-
-struct Bitmap {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>, // RGBA8
-}
-impl Bitmap {
-    fn new(w: u32, h: u32) -> Self {
-        Self {
-            width: w,
-            height: h,
-            pixels: vec![0; (w * h * 4) as usize],
-        }
-    }
-    fn clear(&mut self, c: Colour) {
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let idx = ((y * self.width + x) * 4) as usize;
-                self.pixels[idx] = c.r;
-                self.pixels[idx + 1] = c.g;
-                self.pixels[idx + 2] = c.b;
-                self.pixels[idx + 3] = c.a;
-            }
-        }
-    }
-    fn put_pix(&mut self, x: i32, y: i32, c: Colour) {
-        if x < 0 || y < 0 {
-            return;
-        }
-        let x = x as u32;
-        let y = y as u32;
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let idx = ((y * self.width + x) * 4) as usize;
-        blend(&mut self.pixels, idx, c);
-    }
-    fn hline(&mut self, x: i32, y: i32, len: i32, c: Colour) {
-        if y < 0 || y >= self.height as i32 || len <= 0 {
-            return;
-        }
-        let x = x.max(0);
-        let end = (x + len).min(self.width as i32);
-        for xx in x..end {
-            self.put_pix(xx, y, c);
-        }
-    }
-    fn vline(&mut self, x: i32, y: i32, len: i32, c: Colour) {
-        if x < 0 || x >= self.width as i32 || len <= 0 {
-            return;
-        }
-        let y = y.max(0);
-        let end = (y + len).min(self.height as i32);
-        for yy in y..end {
-            self.put_pix(x, yy, c);
-        }
-    }
-    fn rect_fill(&mut self, x: f64, y: i32, w: f64, h: i32, c: Colour) {
-        let x0 = x.floor() as i32;
-        let x1 = (x + w).ceil() as i32;
-        let y0 = y;
-        let y1 = y + h;
-        for yy in y0..y1 {
-            self.hline(x0, yy, x1 - x0, c);
-        }
-    }
+/// --------------------------- Utility --------------------------------------
+#[inline]
+fn srgb_u8_to_f32(c: u8) -> f32 { (c as f32) / 255.0 }
+#[inline]
+fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> [f32;4] {
+    [srgb_u8_to_f32(r), srgb_u8_to_f32(g), srgb_u8_to_f32(b), srgb_u8_to_f32(a)]
 }
 
 /// --------------------------- Audio Data Model -----------------------------
@@ -1412,88 +1310,6 @@ impl SoundWidget {
         }
     }
 
-    fn render_marker(&self, bmp: &mut Bitmap, sample_idx: i64, col: Colour) {
-        let x = self.get_screen_pos_from_sample_index(sample_idx);
-        let frac = x - x.floor();
-        let gamma = 0.75_f32;
-
-        let mut c = col;
-        c.a = ((col.a as f32) * (1.0 - frac as f32).powf(gamma)).min(255.0) as u8;
-        bmp.vline(x.floor() as i32, self.top, self.height, c);
-
-        let mut c2 = col;
-        c2.a = ((col.a as f32) * (frac as f32).powf(gamma)).min(255.0) as u8;
-        bmp.vline(x.ceil() as i32, self.top, self.height, c2);
-    }
-
-    fn render_waveform(&mut self, bmp: &mut Bitmap, v_zoom_ratio: f64) {
-        let sound_colour = colour(52, 152, 219);
-        if self.sound.is_none() {
-            return;
-        }
-        let sref = self.sound.as_ref().unwrap();
-        let channel_height = self.height / (sref.num_channels as i32).max(1);
-
-        for chan_idx in 0..sref.num_channels {
-            let ch = &sref.channels[chan_idx];
-            // Fill mins/maxes for screen
-            ch.calc_display_data(
-                self.h_offset as i64,
-                &mut self.display_mins,
-                &mut self.display_maxes,
-                self.width as usize,
-                self.h_zoom_ratio,
-            );
-
-            let y_mid =
-                self.top + channel_height * (chan_idx as i32) + channel_height / 2;
-
-            for x in 0..self.width {
-                let max = self.display_maxes[x as usize];
-                let min = self.display_mins[x as usize];
-                let vline_len = ((max as f64 - min as f64) * v_zoom_ratio).ceil() as i32;
-                let y = (y_mid as f64 - (max as f64) * v_zoom_ratio).ceil() as i32;
-                if vline_len == 0 {
-                    bmp.put_pix(self.left + x, y, sound_colour);
-                } else {
-                    bmp.vline(self.left + x, y, vline_len, sound_colour);
-                }
-            }
-
-            // Mid-lines for reference
-            bmp.hline(
-                self.left,
-                y_mid,
-                self.width,
-                colour_a(255, 255, 255, 60),
-            );
-            bmp.hline(
-                self.left,
-                y_mid + (32767.0 * v_zoom_ratio) as i32,
-                self.width,
-                colour_a(255, 255, 255, 60),
-            );
-        }
-    }
-
-    fn render_selection(&self, bmp: &mut Bitmap) {
-        let col = colour_a(255, 40, 59, 63);
-        if self.selection_start < 0 {
-            return;
-        }
-        if self.selection_end >= 0 {
-            let mut s = self.selection_start;
-            let mut e = self.selection_end;
-            if e < s {
-                std::mem::swap(&mut s, &mut e);
-            }
-            let x1 = self.get_screen_pos_from_sample_index(s);
-            let x2 = self.get_screen_pos_from_sample_index(e);
-            bmp.rect_fill(x1, self.top, x2 - x1 + 1.0, self.height, col);
-        } else {
-            self.render_marker(bmp, self.selection_start, col);
-        }
-    }
 
     fn advance(&mut self, input: &mut InputState, mut dt: f32) {
         // Pull immutable facts we need without borrowing `self` across calls.
@@ -1681,68 +1497,87 @@ impl SoundWidget {
         self.advance_playback_pos(dt);
     }
 
-    fn render(&mut self, bmp: &mut Bitmap) {
-        if self.sound.is_none() {
-            return;
-        }
-        let (total_len, num_channels) = {
-            let s = self.sound.as_ref().unwrap();
-            let len = if let Some(first) = s.channels.get(0) {
-                first.get_length() as i64
-            } else { 0 };
-            (len, s.num_channels)
-        };
-        if self.h_zoom_ratio < 0.0 {
-            self.h_zoom_ratio = (total_len as f64) / (self.width as f64);
-            self.target_hzoom_ratio = self.h_zoom_ratio;
-        }
-
-        let v_zoom_ratio = (self.height as f64) / (65536.0 * (num_channels as f64));
-        self.render_waveform(bmp, v_zoom_ratio);
-        self.render_selection(bmp);
-        if self.playback_idx > 0 {
-            self.render_marker(bmp, self.playback_pos as i64, colour_a(255, 255, 255, 90));
-        }
-    }
 }
 
-/// ------------------------------ WGPU setup --------------------------------
+/// ------------------------------ GPU setup ---------------------------------
 
 #[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct ColSpan { y_min: f32, y_max: f32 }
+
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct VsOut {
-    pos: [f32; 4],
-    uv: [f32; 2],
+struct ColUniform {
+    viewport: [f32;2],   // (w,h) - 8 bytes
+    x_offset: f32,       // 4 bytes  
+    _pad: f32,           // 4 bytes
+    tint: [f32;4],       // 16 bytes - total = 32 bytes
 }
 
-const FS_SHADER: &str = r#"
-@group(0) @binding(0) var tex0: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RectUniform {
+    viewport: [f32;2],   // 8 bytes
+    _pad: [f32;2],       // 8 bytes padding
+    tint: [f32;4],       // 16 bytes - total = 32 bytes
+}
 
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+const COLS_WGSL: &str = r#"
+struct UB { viewport: vec2<f32>, x_off: f32, _pad: f32, tint: vec4<f32> };
+@group(0) @binding(0) var<uniform> U : UB;
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
+
+fn px_to_ndc(p: vec2<f32>) -> vec2<f32> {
+  let nx = (p.x / U.viewport.x) * 2.0 - 1.0;
+  let ny = 1.0 - (p.y / U.viewport.y) * 2.0;
+  return vec2<f32>(nx, ny);
+}
 
 @vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(-1.0,  1.0),
-        vec2<f32>( 3.0,  1.0)
-    );
-    var uvs = array<vec2<f32>, 3>(
-        vec2<f32>(0.0, 2.0),
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(2.0, 0.0)
-    );
-    var out: VSOut;
-    out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
-    out.uv = uvs[vid];
-    return out;
+fn vs_cols(@builtin(instance_index) i: u32,
+           @builtin(vertex_index) v: u32,
+           @location(0) yMin: f32,
+           @location(1) yMax: f32) -> VSOut {
+  let x0 = U.x_off + f32(i);
+  let x1 = x0 + 1.0;
+  let y0 = yMin;
+  let y1 = yMax;
+
+  var p: vec2<f32>;
+  switch v {
+    case 0u: { p = vec2<f32>(x0, y0); }
+    case 1u: { p = vec2<f32>(x1, y0); }
+    case 2u: { p = vec2<f32>(x1, y1); }
+    case 3u: { p = vec2<f32>(x0, y0); }
+    case 4u: { p = vec2<f32>(x1, y1); }
+    default: { p = vec2<f32>(x0, y1); }
+  }
+  var out: VSOut;
+  let ndc = px_to_ndc(p);
+  out.pos = vec4<f32>(ndc, 0.0, 1.0);
+  out.color = U.tint;
+  return out;
 }
 
 @fragment
-fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-    return textureSample(tex0, samp, in.uv);
+fn fs_cols(in: VSOut) -> @location(0) vec4<f32> { return in.color; }
+"#;
+
+const RECT_WGSL: &str = r#"
+struct UR { viewport: vec2<f32>, _pad: vec2<f32>, tint: vec4<f32> };
+@group(0) @binding(0) var<uniform> U : UR;
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
+@vertex
+fn vs_rect(@location(0) pos_px: vec2<f32>) -> VSOut {
+  let nx = (pos_px.x / U.viewport.x) * 2.0 - 1.0;
+  let ny = 1.0 - (pos_px.y / U.viewport.y) * 2.0;
+  var out: VSOut;
+  out.pos = vec4<f32>(nx, ny, 0.0, 1.0);
+  out.color = U.tint;
+  return out;
 }
+@fragment
+fn fs_rect(in: VSOut) -> @location(0) vec4<f32> { return in.color; }
 "#;
 
 struct Gpu {
@@ -1750,15 +1585,19 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-
-    pipeline: wgpu::RenderPipeline,
-    bind_layout: wgpu::BindGroupLayout,
-
-    texture: wgpu::Texture,
-    texture_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-    bind_group: wgpu::BindGroup,
-
+    // pipelines
+    cols_pipeline: wgpu::RenderPipeline,
+    rect_pipeline: wgpu::RenderPipeline,
+    // resources for columns
+    cols_uniform: wgpu::Buffer,
+    cols_bind: wgpu::BindGroup,
+    cols_vbuf: wgpu::Buffer,     // per-instance vertex buffer containing ColSpan
+    cols_capacity: u32,          // number of ColSpan items the vbuf can hold
+    // resources for rects
+    rect_uniform: wgpu::Buffer,
+    rect_bind: wgpu::BindGroup,
+    rect_vbuf: wgpu::Buffer, // dynamic verts for tiny quads
+    rect_vcap: u32,          // number of vertices capacity
     size: PhysicalSize<u32>,
 }
 impl Gpu {
@@ -1804,52 +1643,142 @@ impl Gpu {
         };
         surface.configure(&device, &config);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("fs shader"),
-            source: wgpu::ShaderSource::Wgsl(FS_SHADER.into()),
+        // --- Columns pipeline & resources
+        let cols_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("columns.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(COLS_WGSL.into()),
         });
-
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bind layout"),
+        let cols_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cols layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
         });
-
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("pipeline layout"),
-                bind_group_layouts: &[&bind_layout],
-                push_constant_ranges: &[],
-            });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pipeline"),
-            layout: Some(&pipeline_layout),
+        let cols_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cols pl"),
+            bind_group_layouts: &[&cols_layout],
+            push_constant_ranges: &[],
+        });
+        let cols_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("columns pipeline"),
+            layout: Some(&cols_pl_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
+                module: &cols_shader,
+                entry_point: Some("vs_cols"),
+                buffers: &[
+                    // slot 0: per-instance ColSpan { y_min, y_max }
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<ColSpan>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32,
+                                offset: 4,
+                                shader_location: 1,
+                            },
+                        ],
+                    }
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
+                module: &cols_shader,
+                entry_point: Some("fs_cols"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None, // opaque
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let cols_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cols uniform"),
+            size: std::mem::size_of::<ColUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let initial_cols_cap = size.width.max(1);
+        let cols_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cols vbuf"),
+            size: (initial_cols_cap as u64) * (std::mem::size_of::<ColSpan>() as u64),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cols_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cols bind"),
+            layout: &cols_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: cols_uniform.as_entire_binding() },
+            ],
+        });
+
+        // --- Rect pipeline & resources
+        let rect_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rect.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(RECT_WGSL.into()),
+        });
+        let rect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rect layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let rect_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rect pl"),
+            bind_group_layouts: &[&rect_layout],
+            push_constant_ranges: &[],
+        });
+        let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rect pipeline"),
+            layout: Some(&rect_pl),
+            vertex: wgpu::VertexState {
+                module: &rect_shader,
+                entry_point: Some("vs_rect"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<[f32;2]>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        }
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &rect_shader,
+                entry_point: Some("fs_rect"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -1863,70 +1792,65 @@ impl Gpu {
             multiview: None,
             cache: None,
         });
-
-        // Create initial texture matching window size
-        let (texture, texture_view, sampler, bind_group) =
-            Self::create_texture_bindables(&device, &bind_layout, size.width, size.height)?;
+        let rect_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rect uniform"),
+            size: std::mem::size_of::<RectUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rect_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rect bind"),
+            layout: &rect_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: rect_uniform.as_entire_binding() }],
+        });
+        // small dynamic vertex buffer (6 verts per rect). We'll grow on demand.
+        let rect_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rect vbuf"),
+            size: (6 * std::mem::size_of::<[f32;2]>() as u32) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Ok(Self {
             surface,
             device,
             queue,
             config,
-            pipeline,
-            bind_layout,
-            texture,
-            texture_view,
-            sampler,
-            bind_group,
+            cols_pipeline,
+            rect_pipeline,
+            cols_uniform,
+            cols_bind,
+            cols_vbuf,
+            cols_capacity: initial_cols_cap,
+            rect_uniform,
+            rect_bind,
+            rect_vbuf,
+            rect_vcap: 6,
             size,
         })
     }
 
-    fn create_texture_bindables(
-        device: &wgpu::Device,
-        bind_layout: &wgpu::BindGroupLayout,
-        w: u32,
-        h: u32,
-    ) -> Result<(wgpu::Texture, wgpu::TextureView, wgpu::Sampler, wgpu::BindGroup)> {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("canvas tex"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
+    fn ensure_cols_capacity(&mut self, need: u32) {
+        if need <= self.cols_capacity { return; }
+        self.cols_capacity = need.next_power_of_two();
+        self.cols_vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cols vbuf (resized)"),
+            size: (self.cols_capacity as u64) * (std::mem::size_of::<ColSpan>() as u64),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
+        // bind group unchanged (only uniform)
+    }
+
+    fn ensure_rect_vcap(&mut self, verts_needed: u32) {
+        if verts_needed <= self.rect_vcap { return; }
+        self.rect_vcap = verts_needed.next_power_of_two();
+        self.rect_vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rect vbuf (resized)"),
+            size: (self.rect_vcap as u64) * (std::mem::size_of::<[f32;2]>() as u64),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bind group"),
-            layout: bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        Ok((texture, texture_view, sampler, bind_group))
     }
 
     fn resize(&mut self, new_size: PhysicalSize<u32>) -> Result<()> {
@@ -1938,58 +1862,18 @@ impl Gpu {
             self.config.width = clamped_width;
             self.config.height = clamped_height;
             self.surface.configure(&self.device, &self.config);
-
-            let (tex, view, samp, bg) = Self::create_texture_bindables(
-                &self.device,
-                &self.bind_layout,
-                clamped_width,
-                clamped_height,
-            )?;
-            self.texture = tex;
-            self.texture_view = view;
-            self.sampler = samp;
-            self.bind_group = bg;
+            self.ensure_cols_capacity(clamped_width.max(1));
         }
         Ok(())
     }
 
-    fn upload_bitmap(&self, bmp: &Bitmap) {
-        let size = wgpu::Extent3d {
-            width: bmp.width.max(1),
-            height: bmp.height.max(1),
-            depth_or_array_layers: 1,
-        };
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &bmp.pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * bmp.width),
-                rows_per_image: Some(bmp.height),
-            },
-            size,
-        );
-    }
-
-    fn render(&self) -> Result<()> {
-        let frame = self
-            .surface
-            .get_current_texture()
-            .map_err(|e| anyhow!("get_current_texture: {e}"))?;
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("encoder"),
-            });
+    /// Render a frame given:
+    /// - one ColSpan slice per channel (all length = width)
+    /// - overlay rectangles as pixel-space quads (x0,y0)-(x1,y1) with RGBA
+    fn render(&mut self, channel_spans: &[Vec<ColSpan>], rects: &Vec<([f32;2], [f32;2], [f32;4])>) -> Result<()> {
+        let frame = self.surface.get_current_texture().map_err(|e| anyhow!("get_current_texture: {e}"))?;
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("encoder") });
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("rpass"),
@@ -1998,7 +1882,7 @@ impl Gpu {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 44.0/255.0, g: 51.0/255.0, b: 59.0/255.0, a: 1.0 }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -2007,11 +1891,58 @@ impl Gpu {
             occlusion_query_set: None,
         });
 
-        rpass.set_pipeline(&self.pipeline);
-        rpass.set_bind_group(0, &self.bind_group, &[]);
-        rpass.draw(0..3, 0..1);
-        drop(rpass);
+        let vp = [self.size.width as f32, self.size.height as f32];
 
+        // --- Waveform columns
+        rpass.set_pipeline(&self.cols_pipeline);
+
+        // Ensure capacity for ALL spans across channels
+        let total_instances: u32 = channel_spans.iter().map(|v| v.len() as u32).sum();
+        self.ensure_cols_capacity(total_instances);
+
+        let stride_bytes = std::mem::size_of::<ColSpan>() as u64;
+        let mut base_item: u64 = 0;
+
+        for spans in channel_spans.iter() {
+            let count = spans.len() as u64;
+            let byte_off = base_item * stride_bytes;
+            let byte_len = count * stride_bytes;
+
+            // write this channel's spans into its own region
+            self.queue.write_buffer(&self.cols_vbuf, byte_off, bytemuck::cast_slice(spans));
+
+            // bind the slice corresponding to this channel
+            rpass.set_vertex_buffer(0, self.cols_vbuf.slice(byte_off..byte_off + byte_len));
+
+            let tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, 1.0];
+            let cu = ColUniform { viewport: vp, x_offset: 0.0, _pad: 0.0, tint };
+            self.queue.write_buffer(&self.cols_uniform, 0, bytemuck::bytes_of(&cu));
+            rpass.set_bind_group(0, &self.cols_bind, &[]);
+
+            rpass.draw(0..6, 0..(count as u32));
+
+            base_item += count;
+        }
+
+        // --- Overlays
+        rpass.set_pipeline(&self.rect_pipeline);
+        let ru = RectUniform { viewport: vp, _pad: [0.0,0.0], tint: [1.0,1.0,1.0,1.0] };
+        self.queue.write_buffer(&self.rect_uniform, 0, bytemuck::bytes_of(&ru));
+        rpass.set_bind_group(0, &self.rect_bind, &[]);
+        for (p0, p1, rgba) in rects.iter() {
+            let verts: [[f32;2];6] = [
+                [p0[0], p0[1]],[p1[0], p0[1]],[p1[0], p1[1]],
+                [p0[0], p0[1]],[p1[0], p1[1]],[p0[0], p1[1]],
+            ];
+            let ru2 = RectUniform { viewport: vp, _pad: [0.0,0.0], tint: *rgba };
+            self.queue.write_buffer(&self.rect_uniform, 0, bytemuck::bytes_of(&ru2));
+            self.ensure_rect_vcap(6);
+            self.queue.write_buffer(&self.rect_vbuf, 0, bytemuck::cast_slice(&verts));
+            rpass.set_vertex_buffer(0, self.rect_vbuf.slice(..(6 * std::mem::size_of::<[f32;2]>() as u64)));
+            rpass.draw(0..6, 0..1);
+        }
+
+        drop(rpass);
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         Ok(())
@@ -2023,7 +1954,6 @@ impl Gpu {
 struct App {
     window: Option<std::sync::Arc<Window>>,
     gpu: Option<Gpu>,
-    bmp: Bitmap,
     widget: SoundWidget,
     input: InputState,
     last_frame: Instant,
@@ -2033,7 +1963,6 @@ impl App {
         Self {
             window: None,
             gpu: None,
-            bmp: Bitmap::new(1, 1),
             widget: SoundWidget::new(),
             input: InputState::new(),
             last_frame: Instant::now(),
@@ -2053,7 +1982,6 @@ impl ApplicationHandler for App {
             .expect("create window"));
         let size = window.inner_size();
 
-        self.bmp = Bitmap::new(size.width.max(1), size.height.max(1));
         self.widget.set_rect(0, 0, size.width as i32, size.height as i32);
 
         // Try to load from command line argument first
@@ -2127,6 +2055,9 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.last_frame = Instant::now();
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _id: winit::window::WindowId, event: WindowEvent) {
@@ -2148,7 +2079,6 @@ impl ApplicationHandler for App {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(clamped_size).ok();
                 }
-                self.bmp = Bitmap::new(clamped_width, clamped_height);
                 self.widget.set_rect(0, 0, clamped_width as i32, clamped_height as i32);
             }
             WindowEvent::RedrawRequested => {
@@ -2161,15 +2091,85 @@ impl ApplicationHandler for App {
                 }
                 let dtf = dt.as_secs_f32();
 
-                // Advance + Render to CPU bitmap
+                // Advance
                 self.widget.advance(&mut self.input, dtf);
-                self.bmp.clear(colour(44, 51, 59));
-                self.widget.render(&mut self.bmp);
-
-                // Upload + present
-                if let Some(gpu) = self.gpu.as_ref() {
-                    gpu.upload_bitmap(&self.bmp);
-                    gpu.render().ok();
+                // Build per-channel ColSpan lists and overlays
+                let mut channel_spans: Vec<Vec<ColSpan>> = Vec::new();
+                let mut rects: Vec<([f32;2],[f32;2],[f32;4])> = Vec::new(); // (p0(x0,y0), p1(x1,y1), rgba)
+                if let Some(sref) = self.widget.sound.as_ref() {
+                    let num_channels = sref.num_channels.max(1) as i32;
+                    let height = self.widget.height.max(1) as f64;
+                    let width = self.widget.width.max(1) as usize;
+                    let v_zoom_ratio = height / (65536.0 * (num_channels as f64));
+                    for chan_idx in 0..sref.num_channels {
+                        let ch = &sref.channels[chan_idx];
+                        // ensure mins/maxes buffers sized
+                        if self.widget.display_mins.len() != width {
+                            self.widget.display_mins = vec![0; width];
+                            self.widget.display_maxes = vec![0; width];
+                        }
+                        ch.calc_display_data(
+                            self.widget.h_offset as i64,
+                            &mut self.widget.display_mins,
+                            &mut self.widget.display_maxes,
+                            width,
+                            self.widget.h_zoom_ratio,
+                        );
+                        let channel_height = (self.widget.height / num_channels) as i32;
+                        let y_mid = (self.widget.top
+                            + channel_height * (chan_idx as i32)
+                            + channel_height / 2) as f64;
+                        let mut spans = vec![ColSpan::default(); width];
+                        for x in 0..(self.widget.width as usize) {
+                            let maxv = self.widget.display_maxes[x] as f64;
+                            let minv = self.widget.display_mins[x] as f64;
+                            let vline_len = ((maxv - minv) * v_zoom_ratio).ceil();
+                            let y_top = (y_mid - maxv * v_zoom_ratio).ceil();
+                            let y_bot = (y_top + vline_len).clamp(0.0, self.widget.height as f64);
+                            let (y0, y1) = if y_top <= y_bot { (y_top, y_bot) } else { (y_bot, y_top) };
+                            spans[x] = ColSpan { y_min: y0 as f32, y_max: y1 as f32 };
+                        }
+                        channel_spans.push(spans);
+                        // midlines
+                        let ml_y = y_mid as f32;
+                        rects.push(([0.0, ml_y],[self.widget.width as f32, ml_y+1.0], rgba_u8(255,255,255,60)));
+                        let ml2_y = (y_mid + (32767.0 * v_zoom_ratio)) as f32;
+                        rects.push(([0.0, ml2_y],[self.widget.width as f32, ml2_y+1.0], rgba_u8(255,255,255,60)));
+                    }
+                    // selection overlay or marker
+                    if self.widget.selection_start >= 0 {
+                        let sel_col = rgba_u8(255,40,59,63);
+                        if self.widget.selection_end >= 0 {
+                            let mut s = self.widget.selection_start;
+                            let mut e = self.widget.selection_end;
+                            if e < s { std::mem::swap(&mut s, &mut e); }
+                            let x1 = self.widget.get_screen_pos_from_sample_index(s) as f32;
+                            let x2 = self.widget.get_screen_pos_from_sample_index(e) as f32 + 1.0;
+                            rects.push(([x1, self.widget.top as f32],[x2, (self.widget.top + self.widget.height) as f32], sel_col));
+                        } else {
+                            // vertical marker with gamma-ish two-pixel blend
+                            let x = self.widget.get_screen_pos_from_sample_index(self.widget.selection_start) as f32;
+                            let xf = x.fract();
+                            let a1 = (1.0 - xf).powf(0.75) * (90.0/255.0);
+                            let a2 = xf.powf(0.75) * (90.0/255.0);
+                            rects.push(([x.floor(), 0.0],[x.floor()+1.0, self.widget.height as f32], [sel_col[0],sel_col[1],sel_col[2],a1]));
+                            rects.push(([x.ceil(), 0.0],[x.ceil()+1.0, self.widget.height as f32], [sel_col[0],sel_col[1],sel_col[2],a2]));
+                        }
+                    }
+                    // playback marker
+                    if self.widget.playback_idx > 0 {
+                        let x = self.widget.get_screen_pos_from_sample_index(self.widget.playback_pos as i64) as f32;
+                        let xf = x.fract();
+                        let a1 = (1.0 - xf).powf(0.75) * (90.0/255.0);
+                        let a2 = xf.powf(0.75) * (90.0/255.0);
+                        let white = [1.0,1.0,1.0,0.0];
+                        rects.push(([x.floor(), 0.0],[x.floor()+1.0, self.widget.height as f32], [white[0],white[1],white[2],a1]));
+                        rects.push(([x.ceil(), 0.0],[x.ceil()+1.0, self.widget.height as f32], [white[0],white[1],white[2],a2]));
+                    }
+                }
+                // Present
+                if let Some(gpu) = self.gpu.as_mut() {
+                    let _ = gpu.render(&channel_spans, &rects);
                 }
 
                 // Input one-shots are already cleared in about_to_wait. Nothing else to do here.
@@ -2208,7 +2208,9 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
+            if !self.widget.can_sleep_hint {
+                window.request_redraw();
+            }
         }
         // Clear per-frame one-shots right before sleeping to keep wheel/drag sticky during bursts.
         self.input.end_frame();
@@ -2220,7 +2222,8 @@ impl ApplicationHandler for App {
 
 fn main() {
     let event_loop = EventLoop::new().unwrap();
-    event_loop.set_control_flow(ControlFlow::Poll);
+    // Only redraw on input/animation; saves bandwidth/power.
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new();
     event_loop.run_app(&mut app).unwrap();
 }
