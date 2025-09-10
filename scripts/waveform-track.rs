@@ -1,982 +1,1842 @@
 #!/usr/bin/env rust-script
 //! ```cargo
 //! [dependencies]
-//! anyhow = "1"
-//! fnv = "1.0"
-//! hound = "3"
-//! wgpu = "22.0"
+//! anyhow = "1.0"
 //! winit = "0.30"
-//! pollster = "0.3"
 //! env_logger = "0.11"
-//! bytemuck = { version = "1.4", features = ["derive"] }
-//! reqwest = { version = "0.12", features = ["stream"] }
-//! tokio = { version = "1.0", features = ["full"] }
+//! log = "0.4"
+//! wgpu = "26.0.1"
+//! pollster = "0.3"
+//! bytemuck = { version = "1.14", features = ["derive"] }
+//! hound = "3.5"
+//! reqwest = { version = "0.12", features = ["blocking"] }
 //! minimp3 = "0.5"
-//! bincode = "1.3"
-//! serde = { version = "1.0", features = ["derive"] }
-//! dasp = { version = "0.11", features = ["signal", "envelope", "interpolate", "ring_buffer"] }
 //! ```
 
+/*
+   Single-file, rust-script runnable port of the SoundWidget waveform renderer.
+
+   - Data model mirrors the original C++: SampleBlock with LUTs, SoundChannel, Sound.
+   - Rendering path: CPU raster into RGBA8 buffer (PutPix/HLine/VLine/RectFill) then upload
+     to wgpu texture each frame and draw a fullscreen textured triangle.
+   - Interaction & physics: target zoom/offset with damping, selection,
+     playback marker smoothing ("m_playbackPos"), and zoom anchoring correction.
+
+   Run:
+     $ rust-script sound_widget.rs [optional_path_to_wav]
+*/
+
+use std::{
+    collections::{HashSet},
+    env,
+    f32::consts::PI,
+    time::{Duration, Instant},
+};
+
 use anyhow::{anyhow, Result};
-use std::f32::consts::PI;
+use bytemuck::{Pod, Zeroable};
+use hound::{SampleFormat, WavReader};
+use log::*;
+// use wgpu::util::DeviceExt; // not used
 use winit::{
     application::ApplicationHandler,
+    dpi::PhysicalSize,
     event::*,
-    event_loop::{ActiveEventLoop, EventLoop},
-    window::{Window, WindowId},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    window::Window,
 };
-use std::fs;
-use std::hash::{Hash, Hasher};
-use fnv::FnvHasher;
 
-// dasp imports for audio signal processing
-use dasp::Sample;
+/// --------------------------- Utility / Colour -----------------------------
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct LodTex {
-    pub bin_size: usize,
-    pub mins: Vec<f32>,
-    pub maxs: Vec<f32>,
-    pub bins: usize,
+#[derive(Clone, Copy, Debug, Default)]
+struct Colour {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+fn colour(r: u8, g: u8, b: u8) -> Colour {
+    Colour { r, g, b, a: 255 }
+}
+fn colour_a(r: u8, g: u8, b: u8, a: u8) -> Colour {
+    Colour { r, g, b, a }
 }
 
-impl LodTex {
-    pub fn new(bin_size: usize, bins: usize) -> Self {
+/// Alpha blend src over dst (premultiplied-style using u8 math)
+fn blend(dst: &mut [u8], idx: usize, c: Colour) {
+    let sr = c.r as u16;
+    let sg = c.g as u16;
+    let sb = c.b as u16;
+    let sa = c.a as u16;
+
+    let dr = dst[idx] as u16;
+    let dg = dst[idx + 1] as u16;
+    let db = dst[idx + 2] as u16;
+    let da = dst[idx + 3] as u16;
+
+    // Straight alpha over operator: out = s + d*(1-a)
+    let inv = 255 - c.a as u16;
+    let or = (sr * sa + dr * inv) / 255;
+    let og = (sg * sa + dg * inv) / 255;
+    let ob = (sb * sa + db * inv) / 255;
+    let oa = (sa + da * inv / 255).min(255);
+
+    dst[idx] = or as u8;
+    dst[idx + 1] = og as u8;
+    dst[idx + 2] = ob as u8;
+    dst[idx + 3] = oa as u8;
+}
+
+/// --------------------------- CPU Bitmap -----------------------------------
+
+struct Bitmap {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>, // RGBA8
+}
+impl Bitmap {
+    fn new(w: u32, h: u32) -> Self {
         Self {
-            bin_size,
-            mins: vec![0.0; bins],
-            maxs: vec![0.0; bins],
-            bins,
+            width: w,
+            height: h,
+            pixels: vec![0; (w * h * 4) as usize],
+        }
+    }
+    fn clear(&mut self, c: Colour) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let idx = ((y * self.width + x) * 4) as usize;
+                self.pixels[idx] = c.r;
+                self.pixels[idx + 1] = c.g;
+                self.pixels[idx + 2] = c.b;
+                self.pixels[idx + 3] = c.a;
+            }
+        }
+    }
+    fn put_pix(&mut self, x: i32, y: i32, c: Colour) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let x = x as u32;
+        let y = y as u32;
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let idx = ((y * self.width + x) * 4) as usize;
+        blend(&mut self.pixels, idx, c);
+    }
+    fn hline(&mut self, x: i32, y: i32, len: i32, c: Colour) {
+        if y < 0 || y >= self.height as i32 || len <= 0 {
+            return;
+        }
+        let x = x.max(0);
+        let end = (x + len).min(self.width as i32);
+        for xx in x..end {
+            self.put_pix(xx, y, c);
+        }
+    }
+    fn vline(&mut self, x: i32, y: i32, len: i32, c: Colour) {
+        if x < 0 || x >= self.width as i32 || len <= 0 {
+            return;
+        }
+        let y = y.max(0);
+        let end = (y + len).min(self.height as i32);
+        for yy in y..end {
+            self.put_pix(x, yy, c);
+        }
+    }
+    fn rect_fill(&mut self, x: f64, y: i32, w: f64, h: i32, c: Colour) {
+        let x0 = x.floor() as i32;
+        let x1 = (x + w).ceil() as i32;
+        let y0 = y;
+        let y1 = y + h;
+        for yy in y0..y1 {
+            self.hline(x0, yy, x1 - x0, c);
         }
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Signal {
-    pub sample_rate: u32,
-    pub total_samples: usize,
-    lod_picker: LodPicker,
-    lods: Vec<LodTex>,
+/// --------------------------- Audio Data Model -----------------------------
+
+const SAMPLE_MAX_V: i16 = i16::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct SoundPos {
+    block_idx: usize,
+    sample_idx: usize,
 }
 
-impl Signal {
-    pub fn from_pcm(pcm: &[f32], sample_rate: u32) -> Result<Self> {
-        let total_samples = pcm.len();
-        let mut lods = Vec::new();
+#[allow(dead_code)]
+#[derive(Clone)]
+struct SampleBlock {
+    samples: Vec<i16>,
+    len: usize,
+    min_lut: Vec<i16>,
+    max_lut: Vec<i16>,
+}
+impl SampleBlock {
+    const MAX_SAMPLES: usize = 131_072;
+    const SAMPLES_PER_LUT_ITEM: usize = 256; // power of two
+    const LUT_SIZE: usize = Self::MAX_SAMPLES / Self::SAMPLES_PER_LUT_ITEM;
 
-        if pcm.is_empty() {
-            return Ok(Self {
-                sample_rate,
-                total_samples: 0,
-                lod_picker: LodPicker::new(64),
-                lods,
-            });
+    fn new() -> Self {
+        Self {
+            samples: vec![0; Self::MAX_SAMPLES],
+            len: 0,
+            min_lut: vec![0; Self::LUT_SIZE],
+            max_lut: vec![0; Self::LUT_SIZE],
         }
-
-        // Build LOD pyramid using dasp sample operations
-        let base_bin = 8;
-        let mut current_bin_size = base_bin;
-        let mut current_data = pcm.to_vec();
-
-        // Always create at least one LOD level, even for small data
-        loop {
-            let bins = (current_data.len() + current_bin_size - 1) / current_bin_size;
-            let mut lod = LodTex::new(current_bin_size, bins);
-
-            for b in 0..bins {
-                let start = b * current_bin_size;
-                let end = (start + current_bin_size).min(current_data.len());
-
-                // Find min/max using dasp Sample trait operations
-                let mut min_val = f32::MAX;
-                let mut max_val = f32::MIN;
-
-                for &sample in &current_data[start..end] {
-                    // Use dasp Sample trait for proper comparison
-                    if sample < min_val {
-                        min_val = sample;
-                    }
-                    if sample > max_val {
-                        max_val = sample;
-                    }
+    }
+    fn recalc_luts(&mut self) {
+        let mut cur = 0usize;
+        for i in 0..Self::LUT_SIZE {
+            let mut mn = i16::MAX;
+            let mut mx = i16::MIN;
+            for _ in 0..Self::SAMPLES_PER_LUT_ITEM {
+                if cur >= self.len {
+                    break;
                 }
-
-                lod.mins[b] = min_val;
-                lod.maxs[b] = max_val;
+                let s = self.samples[cur];
+                if s < mn {
+                    mn = s;
+                }
+                if s > mx {
+                    mx = s;
+                }
+                cur += 1;
             }
+            self.min_lut[i] = mn;
+            self.max_lut[i] = mx;
+        }
+    }
+}
 
-            lods.push(lod);
+#[derive(Clone)]
+struct SoundChannel {
+    blocks: Vec<SampleBlock>,
+}
 
-            // Stop if we only have one bin or if data is too small to downsample meaningfully
-            if bins <= 1 || current_data.len() <= current_bin_size {
+impl SoundChannel {
+    fn get_sound_pos_from_sample_idx(&self, mut sample_idx: i64) -> SoundPos {
+        let mut block_idx = 0usize;
+        while block_idx < self.blocks.len() {
+            let len = self.blocks[block_idx].len as i64;
+            if sample_idx < len {
                 break;
             }
-
-            // Prepare next level by downsampling using dasp sample operations
-            let next_len = (current_data.len() + 1) / 2;
-            let mut next_data = Vec::with_capacity(next_len);
-            for i in 0..next_len {
-                let i0 = 2 * i;
-                let i1 = (i0 + 1).min(current_data.len() - 1);
-                // Simple average for downsampling using dasp Sample trait
-                let sample0 = current_data[i0];
-                let sample1 = current_data[i1];
-                let avg = (sample0 + sample1) * 0.5;
-                next_data.push(avg);
+            sample_idx -= len;
+            block_idx += 1;
+        }
+        SoundPos {
+            block_idx,
+            sample_idx: sample_idx.max(0) as usize,
+        }
+    }
+    /// Advance position across blocks; returns Some(block) we end on or None if beyond.
+    fn increment_sound_pos(&self, pos: &mut SoundPos, mut num_samples: usize) -> Option<&SampleBlock> {
+        if pos.block_idx >= self.blocks.len() {
+            return None;
+        }
+        let mut block = &self.blocks[pos.block_idx];
+        assert!(pos.sample_idx < block.len);
+        while num_samples > 0 {
+            if pos.sample_idx + num_samples < block.len {
+                pos.sample_idx += num_samples;
+                num_samples = 0;
+            } else {
+                let step = block.len - pos.sample_idx;
+                num_samples -= step;
+                pos.block_idx += 1;
+                if pos.block_idx >= self.blocks.len() {
+                    return None;
+                }
+                block = &self.blocks[pos.block_idx];
+                pos.sample_idx = 0;
             }
-            current_data = next_data;
-            current_bin_size *= 2;
         }
-
-        Ok(Self {
-            sample_rate,
-            total_samples,
-            lod_picker: LodPicker::new(64), // max_env_radius_bins
-            lods,
-        })
+        Some(block)
+    }
+    fn get_length(&self) -> usize {
+        self.blocks.iter().map(|b| b.len).sum()
     }
 
-    pub fn choose_lods(&mut self, spp: f32) -> (Option<usize>, Option<usize>, f32) {
-        self.lod_picker.choose(&self.lods, spp)
-    }
-
-    pub fn get_lod_info(&self, level: usize) -> Option<&LodTex> {
-        self.lods.get(level)
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct LodPicker {
-    max_env_radius_bins: f32,
-    coord: f32,
-    prev_spp: f32,
-    init: bool,
-}
-
-impl LodPicker {
-    pub fn new(max_env_radius_bins: usize) -> Self {
-        Self {
-            max_env_radius_bins: max_env_radius_bins as f32,
-            coord: 0.0,
-            prev_spp: 0.0,
-            init: false,
+    /// Delete inclusive range [startIdx, endIdx].
+    fn delete(&mut self, start_idx: i64, end_idx: i64) {
+        if end_idx < start_idx {
+            return;
         }
-    }
-
-    pub fn choose(&mut self, levels: &[LodTex], spp: f32) -> (Option<usize>, Option<usize>, f32) {
-        if levels.is_empty() {
-            return (None, None, 0.0);
-        }
-        if levels.len() == 1 {
-            return (Some(0), Some(0), 0.0);
-        }
-
-        let max_level = (levels.len() - 1) as i32;
-        let bin = |i: i32| levels[i.clamp(0, max_level) as usize].bin_size.max(1) as f32;
-
-        // target coord based on spp within [i,i+1]
-        let mut target = if spp >= bin(max_level) {
-            max_level as f32
-        } else {
-            let mut i = 0;
-            while i < max_level && spp >= bin(i + 1) {
-                i += 1;
+        let mut remaining = (end_idx - start_idx + 1).max(0) as usize;
+        let mut pos = self.get_sound_pos_from_sample_idx(start_idx);
+        while pos.block_idx < self.blocks.len() && remaining > 0 {
+            let block = &mut self.blocks[pos.block_idx];
+            let left_in_block = block.len.saturating_sub(pos.sample_idx);
+            if remaining >= left_in_block {
+                // Trim to start
+                block.len = pos.sample_idx;
+                pos.sample_idx = 0;
+                remaining -= left_in_block;
+                block.recalc_luts();
+                pos.block_idx += 1;
+            } else {
+                // Delete middle chunk
+                let to_copy = block.len - (pos.sample_idx + remaining);
+                let src_from = pos.sample_idx + remaining;
+                // move trailing samples down
+                for i in 0..to_copy {
+                    block.samples[pos.sample_idx + i] = block.samples[src_from + i];
+                }
+                block.len -= remaining;
+                block.recalc_luts();
+                break;
             }
-            let a = bin(i);
-            let b = bin(i + 1);
-            let frac = ((spp - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
-            i as f32 + frac
+        }
+        // Remove empty blocks
+        self.blocks.retain(|b| b.len > 0);
+    }
+
+    /// Insert takes ownership of src channel contents
+    fn insert(&mut self, dst_idx: i64, mut src: SoundChannel) {
+        let dst_pos = self.get_sound_pos_from_sample_idx(dst_idx);
+        let after_idx = dst_pos.block_idx + 1;
+
+        // Make space for src blocks + 1 split block
+        let to_move = self.blocks.len().saturating_sub(after_idx);
+        let extra = src.blocks.len() + 1;
+        self.blocks.resize(self.blocks.len() + extra, SampleBlock::new());
+        // shift tail
+        for i in (0..to_move).rev() {
+            let from = after_idx + i;
+            let to = from + extra;
+            self.blocks[to] = std::mem::replace(&mut self.blocks[from], SampleBlock::new());
+        }
+
+        // Insert src blocks
+        for (i, mut b) in src.blocks.drain(..).enumerate() {
+            b.recalc_luts();
+            self.blocks[after_idx + i] = b;
+        }
+
+        // Split the block we inserted into
+        let split_idx = dst_pos.block_idx;
+        let (left_len, right_len) = {
+            let blk = &self.blocks[split_idx];
+            (dst_pos.sample_idx, blk.len - dst_pos.sample_idx)
         };
 
-        // coverage guard on coarse side (avoid breathing)
-        let covered = |c: f32| {
-            let b_idx = c.ceil().clamp(0.0, max_level as f32) as i32;
-            let half_window_bins = 0.5 * spp / bin(b_idx);
-            half_window_bins <= (self.max_env_radius_bins - 2.0)
-        };
-        if !covered(target) {
-            let mut b_idx = target.ceil() as i32;
-            while b_idx < max_level && 0.5 * spp / bin(b_idx) > (self.max_env_radius_bins - 2.0) {
-                b_idx += 1;
-            }
-            target = target.max(b_idx as f32 - 1e-3);
-        }
-
-        // ease in coord space
-        if !self.init {
-            self.coord = target;
-            self.init = true;
-        }
-        let dspp = spp - self.prev_spp;
-        self.prev_spp = spp;
-
-        let dt = 1.0 / 60.0; // you can pass real dt from JS if you want
-        let spp_vel = dspp / dt;
-        let moving = spp_vel.abs() > 8.0;
-        let err = target - self.coord;
-
-        let mut rate = if spp_vel < 0.0 { 14.0 } else { 9.0 } + 10.0 * err.abs();
-        if !moving {
-            rate = rate.max(40.0);
-            if err.abs() < 0.06 {
-                self.coord = target;
+        // Right side becomes the block just before tail start (after inserts)
+        let right_target = after_idx + src.blocks.len();
+        let mut new_block = SampleBlock::new();
+        new_block.len = right_len;
+        {
+            let blk = &self.blocks[split_idx];
+            for i in 0..right_len {
+                new_block.samples[i] = blk.samples[dst_pos.sample_idx + i];
             }
         }
-        let ease = 1.0 - (-rate * dt).exp();
-        self.coord = (self.coord + err * ease).clamp(0.0, max_level as f32);
+        new_block.recalc_luts();
+        self.blocks[right_target] = new_block;
 
-        let a = self.coord.floor() as usize;
-        let b = self.coord.ceil() as usize;
-        let t = (self.coord - a as f32).clamp(0.0, 1.0);
-        (Some(a), Some(b), t)
-    }
-}
-
-// Test utilities
-
-/// Generate a test mono signal with complex characteristics
-fn synth_test_signal(sample_rate: u32, seconds: f32) -> Vec<f32> {
-    let n = (sample_rate as f32 * seconds) as usize;
-    let sr = sample_rate as f32;
-    let mut out = Vec::with_capacity(n);
-
-    // Components
-    let a1 = 0.70_f32; // 440 Hz
-    let a2 = 0.25_f32; // 880 Hz
-    let a3 = 0.15_f32; // slow AM wobble
-    let a4 = 0.10_f32; // mild chirp
-
-    for i in 0..n {
-        let t = i as f32 / sr;
-        let sine1 = (2.0 * PI * 440.0 * t).sin();
-        let sine2 = (2.0 * PI * 880.0 * t).sin();
-        // Amplitude wobble ~2 Hz
-        let wobble = 0.5 * (1.0 + (2.0 * PI * 2.0 * t).sin());
-        // Linear chirp from 220→1760 Hz
-        let f_chirp = 220.0 + (1760.0 - 220.0) * (t / seconds).min(1.0).max(0.0);
-        let chirp = (2.0 * PI * f_chirp * t).sin();
-
-        let v = a1 * sine1 * wobble + a2 * sine2 + a3 * wobble + a4 * chirp;
-        // Use dasp Sample trait for proper clipping
-        let sample: f32 = Sample::from_sample(v.max(-1.0).min(1.0));
-        out.push(sample);
-    }
-    out
-}
-
-/// Write a mono f32 signal to 16-bit WAV in-memory and return the bytes.
-
-
-
-
-
-// ==================== STRATEGY PATTERN FOR DATA ACCESS ====================
-
-/// Strategy trait for accessing waveform data from different sources
-pub trait WaveformDataSource: Send + Sync {
-    fn fetch_data(&self) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send;
-    fn cache_key(&self) -> String;
-}
-
-/// CDN data source implementation
-pub struct CdnDataSource {
-    pub url: String,
-}
-
-impl WaveformDataSource for CdnDataSource {
-    async fn fetch_data(&self) -> Result<Vec<u8>> {
-        let response = reqwest::get(&self.url).await?;
-        let bytes = response.bytes().await?;
-        Ok(bytes.to_vec())
-    }
-
-    fn cache_key(&self) -> String {
-        let mut hasher = FnvHasher::default();
-        self.url.hash(&mut hasher);
-        format!("cdn_{}", hasher.finish())
-    }
-}
-
-/// File system data source implementation
-pub struct FileSystemDataSource {
-    pub path: String,
-}
-
-impl WaveformDataSource for FileSystemDataSource {
-    async fn fetch_data(&self) -> Result<Vec<u8>> {
-        let bytes = tokio::fs::read(&self.path).await?;
-        Ok(bytes)
-    }
-
-    fn cache_key(&self) -> String {
-        format!("file_{}", self.path)
-    }
-}
-
-// ==================== MP3 DECODING AND CACHING ====================
-
-/// Cache for decoded waveform data
-pub struct WaveformCache {
-    cache_dir: String,
-}
-
-impl WaveformCache {
-    pub fn new() -> Result<Self> {
-        let cache_dir = "cache/waveforms".to_string();
-        fs::create_dir_all(&cache_dir)?;
-        Ok(Self { cache_dir })
-    }
-
-    pub async fn get_or_fetch<T: WaveformDataSource>(
-        &self,
-        source: &T,
-    ) -> Result<Signal> {
-        let cache_path = format!("{}/{}.cache", self.cache_dir, source.cache_key());
-        println!("🔍 Looking for cache at: {}", cache_path);
-
-        // Try to load from cache first
-        if let Ok(cached_data) = tokio::fs::read(&cache_path).await {
-            println!("✅ Found cached data, deserializing...");
-            if let Ok(signal) = bincode::deserialize(&cached_data) {
-                println!("🚀 Successfully loaded signal from cache!");
-                return Ok(signal);
-            } else {
-                println!("⚠️ Cache file corrupted, will re-fetch");
-            }
-        } else {
-            println!("📭 No cache found, fetching fresh data...");
+        // Truncate left block
+        {
+            let blk = &mut self.blocks[split_idx];
+            blk.len = left_len;
+            blk.recalc_luts();
         }
-
-        // Fetch and decode
-        println!("🌐 Fetching MP3 data from source...");
-        let mp3_data = source.fetch_data().await?;
-        println!("📦 Downloaded {} bytes of MP3 data", mp3_data.len());
-
-        println!("🎵 Decoding MP3 to PCM...");
-        let pcm_data = decode_mp3(&mp3_data)?;
-        println!("✨ Decoded {} samples at {} Hz", pcm_data.samples.len(), pcm_data.sample_rate);
-
-        println!("🏗️ Building LOD pyramid...");
-        let signal = Signal::from_pcm(&pcm_data.samples, pcm_data.sample_rate)?;
-        println!("🎯 Created signal with {} LOD levels", signal.lods.len());
-
-        // Cache the result
-        println!("💾 Caching result...");
-        if let Ok(serialized) = bincode::serialize(&signal) {
-            if let Err(e) = tokio::fs::write(&cache_path, serialized).await {
-                println!("⚠️ Failed to cache result: {:?}", e);
-            } else {
-                println!("✅ Successfully cached signal");
-            }
-        }
-
-        Ok(signal)
     }
-}
 
-/// Decoded PCM data structure using dasp types
-pub struct PcmData {
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
-}
+    /// Exact port of CalcMinMaxForRange using LUT speedups.
+    fn calc_min_max_for_range(&self, pos: &mut SoundPos, mut num_samples: usize, out_min: &mut i16, out_max: &mut i16) {
+        if pos.block_idx >= self.blocks.len() {
+            *out_min = 0;
+            *out_max = 0;
+            return;
+        }
+        let mut block = &self.blocks[pos.block_idx];
 
-/// Decode MP3 data to PCM samples using dasp sample conversion
-pub fn decode_mp3(mp3_data: &[u8]) -> Result<PcmData> {
-    let mut decoder = minimp3::Decoder::new(mp3_data);
-    let mut all_samples = Vec::new();
-    let mut sample_rate = 44100; // Default
+        let mut mn = i16::MAX;
+        let mut mx = i16::MIN;
 
-    loop {
-        match decoder.next_frame() {
-            Ok(minimp3::Frame { data, sample_rate: sr, channels, .. }) => {
-                sample_rate = sr as u32;
-
-                // Convert i16 samples to f32 using dasp Sample trait
-                if channels == 2 {
-                    // Convert stereo to mono by taking left channel
-                    for chunk in data.chunks(2) {
-                        let sample_i16 = chunk[0];
-                        let sample_f32: f32 = Sample::from_sample(sample_i16);
-                        all_samples.push(sample_f32);
-                    }
-                } else {
-                    // Mono conversion
-                    for &sample_i16 in &data {
-                        let sample_f32: f32 = Sample::from_sample(sample_i16);
-                        all_samples.push(sample_f32);
-                    }
+        // Slow part at start: align to LUT boundary
+        {
+            let lut_mask = SampleBlock::SAMPLES_PER_LUT_ITEM - 1;
+            let to_boundary = (SampleBlock::SAMPLES_PER_LUT_ITEM - (pos.sample_idx & lut_mask)) & lut_mask;
+            let mut slow = to_boundary.min(num_samples);
+            slow = slow.min(block.len.saturating_sub(pos.sample_idx));
+            let end = pos.sample_idx + slow;
+            for i in pos.sample_idx..end {
+                let s = block.samples[i];
+                if s < mn {
+                    mn = s
+                }
+                if s > mx {
+                    mx = s
                 }
             }
-            Err(minimp3::Error::Eof) => break,
-            Err(e) => return Err(anyhow!("MP3 decode error: {:?}", e)),
+            num_samples -= slow;
+            if let Some(b) = self.increment_sound_pos(pos, slow) {
+                block = b;
+            } else {
+                *out_min = mn;
+                *out_max = mx;
+                return;
+            }
+        }
+
+        // Fast part: consume full LUT items
+        while num_samples > SampleBlock::SAMPLES_PER_LUT_ITEM {
+            let need_items = num_samples / SampleBlock::SAMPLES_PER_LUT_ITEM;
+            let cur_item = pos.sample_idx / SampleBlock::SAMPLES_PER_LUT_ITEM;
+            let items_in_block = ((block.len - 1) / SampleBlock::SAMPLES_PER_LUT_ITEM) + 1;
+            let left_in_block = items_in_block - cur_item;
+            let use_items = need_items.min(left_in_block);
+
+            for item in cur_item..(cur_item + use_items) {
+                let mn_item = block.min_lut[item];
+                let mx_item = block.max_lut[item];
+                if mn_item < mn {
+                    mn = mn_item
+                }
+                if mx_item > mx {
+                    mx = mx_item
+                }
+            }
+
+            let before_left = block.len - pos.sample_idx;
+            let mut processed = use_items * SampleBlock::SAMPLES_PER_LUT_ITEM;
+            if num_samples > before_left {
+                processed = before_left;
+            }
+
+            num_samples -= processed;
+            if let Some(b) = self.increment_sound_pos(pos, processed) {
+                block = b;
+            } else {
+                *out_min = mn;
+                *out_max = mx;
+                return;
+            }
+        }
+
+        // Slow tail
+        while num_samples > 0 {
+            let end = (pos.sample_idx + num_samples).min(block.len);
+            let n_this = end - pos.sample_idx;
+            for i in pos.sample_idx..end {
+                let s = block.samples[i];
+                if s < mn {
+                    mn = s
+                }
+                if s > mx {
+                    mx = s
+                }
+            }
+            if let Some(b) = self.increment_sound_pos(pos, n_this) {
+                block = b;
+            } else {
+                break;
+            }
+            num_samples -= n_this;
+        }
+
+        *out_min = mn;
+        *out_max = mx;
+    }
+
+    /// Port of CalcDisplayData
+    fn calc_display_data(
+        &self,
+        start_sample_idx: i64,
+        mins: &mut [i16],
+        maxes: &mut [i16],
+        width_in_pixels: usize,
+        samples_per_pixel: f64,
+    ) {
+        let mut pos = self.get_sound_pos_from_sample_idx(start_sample_idx);
+        let width_err_per_px = samples_per_pixel - samples_per_pixel.floor();
+        let mut err = 0.0_f64;
+
+        for x in 0..width_in_pixels {
+            if pos.block_idx < self.blocks.len() {
+                let mut samples_this_px = samples_per_pixel.floor() as usize;
+                if err > 1.0 {
+                    samples_this_px += 1;
+                    err -= 1.0;
+                }
+                err += width_err_per_px;
+
+                let mut mn = 0i16;
+                let mut mx = 0i16;
+                self.calc_min_max_for_range(&mut pos, samples_this_px.max(1), &mut mn, &mut mx);
+
+                // Join vlines with previous to avoid gaps
+                if x > 0 {
+                    if mn > maxes[x - 1] {
+                        mins[x] = maxes[x - 1] + 1;
+                        maxes[x] = mx;
+                    } else if mx < mins[x - 1] {
+                        maxes[x] = mins[x - 1] - 1;
+                        mins[x] = mn;
+                    } else {
+                        mins[x] = mn;
+                        maxes[x] = mx;
+                    }
+                } else {
+                    mins[x] = mn;
+                    maxes[x] = mx;
+                }
+            } else {
+                mins[x] = 0;
+                maxes[x] = 0;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Sound {
+    channels: Vec<SoundChannel>,
+    num_channels: usize,
+    sample_rate: u32,
+    cached_len: i64, // length in samples per-channel
+    filename: String,
+}
+impl Sound {
+    fn new() -> Self {
+        Self {
+            channels: vec![],
+            num_channels: 0,
+            sample_rate: 44100,
+            cached_len: -1,
+            filename: String::new(),
+        }
+    }
+    fn get_length(&mut self) -> i64 {
+        if self.num_channels == 0 {
+            return 0;
+        }
+        if self.cached_len < 0 {
+            self.cached_len = self.channels[0].get_length() as i64;
+        }
+        self.cached_len
+    }
+    fn delete(&mut self, start_idx: i64, end_idx: i64) {
+        for ch in &mut self.channels {
+            ch.delete(start_idx, end_idx);
+        }
+        self.cached_len = -1;
+    }
+    fn insert(&mut self, start_idx: i64, sound: Sound) -> Result<()> {
+        if sound.num_channels != self.num_channels {
+            return Err(anyhow!("Wrong number of channels"));
+        }
+        for i in 0..self.num_channels {
+            let src = sound.channels[i].clone();
+            self.channels[i].insert(start_idx, src);
+        }
+        self.cached_len = -1;
+        Ok(())
+    }
+    fn fade_in(&mut self, start_idx: i64, end_idx: i64) {
+        self.set_volume_helper(start_idx, end_idx, 0.0, 1.0);
+    }
+    fn fade_out(&mut self, start_idx: i64, end_idx: i64) {
+        self.set_volume_helper(start_idx, end_idx, 1.0, 0.0);
+    }
+    fn normalize(&mut self, start_idx: i64, end_idx: i64) {
+        if end_idx <= start_idx {
+            return;
+        }
+        let len = (end_idx - start_idx + 1) as usize;
+        let mut max_abs = 0i64;
+        for ch in &self.channels {
+            let mut pos = ch.get_sound_pos_from_sample_idx(start_idx);
+            let mut block = &ch.blocks[pos.block_idx];
+            let mut remaining = len;
+            while remaining > 0 {
+                let s = block.samples[pos.sample_idx] as i64;
+                max_abs = max_abs.max(s.abs());
+                if let Some(b) = ch.increment_sound_pos(&mut pos, 1) {
+                    block = b;
+                } else {
+                    break;
+                }
+                remaining -= 1;
+            }
+        }
+        if max_abs == 0 {
+            return;
+        }
+        let gain = SAMPLE_MAX_V as f64 / max_abs as f64;
+        self.set_volume_helper(start_idx, end_idx, gain, gain);
+    }
+    fn set_volume_helper(&mut self, start_idx: i64, end_idx: i64, start_vol: f64, end_vol: f64) {
+        if end_idx <= start_idx {
+            return;
+        }
+        let len = (end_idx - start_idx + 1) as usize;
+        let vol_inc = (end_vol - start_vol) / (len as f64);
+
+        for ch in &mut self.channels {
+            let mut pos = ch.get_sound_pos_from_sample_idx(start_idx);
+            for i in 0..len {
+                let vol = start_vol + (i as f64) * vol_inc;
+                if pos.block_idx >= ch.blocks.len() {
+                    break;
+                }
+                let s = ch.blocks[pos.block_idx].samples[pos.sample_idx] as f64 * vol;
+                let s = s.clamp(i16::MIN as f64, SAMPLE_MAX_V as f64);
+                ch.blocks[pos.block_idx].samples[pos.sample_idx] = s as i16;
+
+                let moved = {
+                    // manually advance pos by 1, with mutation
+                    if pos.sample_idx + 1 < ch.blocks[pos.block_idx].len {
+                        pos.sample_idx += 1;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if moved {
+                    // Recalc previous block if we crossed a boundary
+                    ch.blocks[pos.block_idx].recalc_luts();
+                    pos.block_idx += 1;
+                    pos.sample_idx = 0;
+                }
+            }
+            if pos.block_idx < ch.blocks.len() {
+                ch.blocks[pos.block_idx].recalc_luts();
+            }
         }
     }
 
-    if all_samples.is_empty() {
-        return Err(anyhow!("No audio data found in MP3"));
+    /// Load 16-bit PCM mono/stereo WAV. Blocks are filled per channel, with LUTs.
+    fn load_wav(path: &str) -> Result<Self> {
+        let mut r = WavReader::open(path)?;
+        let spec = r.spec();
+        if spec.sample_format != SampleFormat::Int || spec.bits_per_sample != 16 {
+            return Err(anyhow!("Only 16-bit PCM WAV supported"));
+        }
+        let channels = spec.channels as usize;
+        if !(channels == 1 || channels == 2) {
+            return Err(anyhow!("Only mono or stereo files supported"));
+        }
+
+        let interleaved: Vec<i16> = r.samples::<i16>().map(|s| s.unwrap_or(0)).collect();
+        // Split into channel vectors
+        let frames = interleaved.len() / channels;
+
+        let mut sound = Sound::new();
+        sound.num_channels = channels;
+        sound.sample_rate = spec.sample_rate;
+        sound.filename = path.to_string();
+        sound.channels = (0..channels).map(|_| SoundChannel { blocks: vec![] }).collect();
+
+        for ch in 0..channels {
+            let mut cursor = 0usize;
+            while cursor < frames {
+                let mut block = SampleBlock::new();
+                let mut count = 0usize;
+                while count < SampleBlock::MAX_SAMPLES && cursor + count < frames {
+                    let s = interleaved[(cursor + count) * channels + ch];
+                    block.samples[count] = s;
+                    count += 1;
+                }
+                block.len = count;
+                block.recalc_luts();
+                sound.channels[ch].blocks.push(block);
+                cursor += count;
+            }
+        }
+        Ok(sound)
+    }
+    
+    /// Load MP3 data and convert to 16-bit PCM WAV-like format
+    fn load_mp3(mp3_data: &[u8]) -> Result<Self> {
+        let mut decoder = minimp3::Decoder::new(mp3_data);
+        let mut all_samples = Vec::new();
+        let mut sample_rate = 44100; // Default
+        let mut channels = 1;
+
+        // Decode all frames
+        loop {
+            match decoder.next_frame() {
+                Ok(minimp3::Frame { data, sample_rate: sr, channels: ch, .. }) => {
+                    sample_rate = sr as u32;
+                    channels = ch;
+                    all_samples.extend_from_slice(&data);
+                }
+                Err(minimp3::Error::Eof) => break,
+                Err(e) => return Err(anyhow!("MP3 decode error: {:?}", e)),
+            }
+        }
+
+        if all_samples.is_empty() {
+            return Err(anyhow!("No audio data found in MP3"));
+        }
+
+        // Convert to Sound structure
+        let frames = all_samples.len() / channels;
+        let mut sound = Sound::new();
+        sound.num_channels = channels.min(2); // Support only mono/stereo
+        sound.sample_rate = sample_rate;
+        sound.filename = "mp3_audio".to_string();
+        sound.channels = (0..sound.num_channels).map(|_| SoundChannel { blocks: vec![] }).collect();
+
+        // If we have more than 2 channels, just take the first 2
+        let channels_to_use = channels.min(2);
+        
+        for ch in 0..channels_to_use {
+            let mut cursor = 0usize;
+            while cursor < frames {
+                let mut block = SampleBlock::new();
+                let mut count = 0usize;
+                while count < SampleBlock::MAX_SAMPLES && cursor + count < frames {
+                    let sample_idx = (cursor + count) * channels + ch;
+                    let s = if sample_idx < all_samples.len() {
+                        all_samples[sample_idx]
+                    } else {
+                        0
+                    };
+                    block.samples[count] = s;
+                    count += 1;
+                }
+                block.len = count;
+                block.recalc_luts();
+                sound.channels[ch].blocks.push(block);
+                cursor += count;
+            }
+        }
+
+        Ok(sound)
+    }
+}
+
+/// Function to fetch MP3 from CDN
+fn fetch_mp3_from_cdn(url: &str) -> Result<Vec<u8>> {
+    println!("Fetching MP3 from: {}", url);
+    let response = reqwest::blocking::get(url)?;
+    if !response.status().is_success() {
+        return Err(anyhow!("Failed to fetch MP3: HTTP {}", response.status()));
+    }
+    let bytes = response.bytes()?;
+    println!("Downloaded {} bytes", bytes.len());
+    Ok(bytes.to_vec())
+}
+
+/// ------------------------ Input State (g_input-like) ----------------------
+
+struct InputState {
+    mouse_x: i32,
+    mouse_y: i32,
+    last_mouse_x: i32,
+    last_mouse_y: i32,
+    mouse_vel_x: f64,
+    mouse_vel_z_steps: i32, // wheel "clicks" accumulated this frame
+    lmb: bool,
+    lmb_clicked: bool,
+    lmb_unclicked: bool,
+    mmb: bool,
+    mmb_unclicked: bool,
+    rmb: bool,
+    wheel_pan_x: f64,       // accumulate horizontal wheel/trackpad delta for panning
+    keys_down: HashSet<KeyCode>,
+    keys_pressed_this_frame: HashSet<KeyCode>,
+}
+impl InputState {
+    fn new() -> Self {
+        Self {
+            mouse_x: 0,
+            mouse_y: 0,
+            last_mouse_x: 0,
+            last_mouse_y: 0,
+            mouse_vel_x: 0.0,
+            mouse_vel_z_steps: 0,
+            lmb: false,
+            lmb_clicked: false,
+            lmb_unclicked: false,
+            mmb: false,
+            mmb_unclicked: false,
+            rmb: false,
+            wheel_pan_x: 0.0,
+            keys_down: HashSet::new(),
+            keys_pressed_this_frame: HashSet::new(),
+        }
+    }
+    fn begin_frame(&mut self) {
+        self.mouse_vel_x = 0.0;
+        self.mouse_vel_z_steps = 0;
+        self.wheel_pan_x = 0.0;
+        self.lmb_clicked = false;
+        self.lmb_unclicked = false;
+        self.mmb_unclicked = false;
+        self.keys_pressed_this_frame.clear();
+    }
+    fn end_frame(&mut self) {
+        self.last_mouse_x = self.mouse_x;
+        self.last_mouse_y = self.mouse_y;
+    }
+    fn on_cursor(&mut self, x: f64, y: f64) {
+        self.mouse_x = x.round() as i32;
+        self.mouse_y = y.round() as i32;
+        self.mouse_vel_x = (self.mouse_x - self.last_mouse_x) as f64;
+    }
+    fn on_mouse_input(&mut self, button: MouseButton, pressed: bool) {
+        match button {
+            MouseButton::Left => {
+                if pressed && !self.lmb {
+                    self.lmb_clicked = true;
+                }
+                if !pressed && self.lmb {
+                    self.lmb_unclicked = true;
+                }
+                self.lmb = pressed;
+            }
+            MouseButton::Middle => {
+                if !pressed && self.mmb {
+                    self.mmb_unclicked = true;
+                }
+                self.mmb = pressed;
+            }
+            MouseButton::Right => {
+                self.rmb = pressed;
+            }
+            _ => {}
+        }
+    }
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        match delta {
+            // Horizontal wheel deltas => PAN (two-finger swipe left/right)
+            MouseScrollDelta::LineDelta(x, y) => {
+                // Convert WHEEL "lines" to pixels-ish for smoother pan
+                self.wheel_pan_x += x as f64 * 40.0;
+                // Vertical wheel => ZOOM. Make it intuitive: scroll up => zoom in
+                if y > 0.0 { self.mouse_vel_z_steps += 1; }
+                else if y < 0.0 { self.mouse_vel_z_steps -= 1; }
+            }
+            MouseScrollDelta::PixelDelta(p) => {
+                self.wheel_pan_x += p.x as f64;
+                // Vertical pixels => accumulate zoom steps coarsely
+                if p.y > 0.0 { self.mouse_vel_z_steps += 1; }
+                else if p.y < 0.0 { self.mouse_vel_z_steps -= 1; }
+            }
+        }
+    }
+    fn on_key(&mut self, code: KeyCode, pressed: bool) {
+        if pressed {
+            if !self.keys_down.contains(&code) {
+                self.keys_pressed_this_frame.insert(code.clone());
+            }
+            self.keys_down.insert(code);
+        } else {
+            self.keys_down.remove(&code);
+        }
+    }
+    fn key(&self, kc: KeyCode) -> bool {
+        self.keys_down.contains(&kc)
+    }
+    fn key_down(&self, kc: KeyCode) -> bool {
+        self.keys_pressed_this_frame.contains(&kc)
+    }
+}
+
+/// ----------------------------- SoundWidget -------------------------------
+
+struct SoundWidget {
+    // Geometry
+    width: i32,
+    height: i32,
+    left: i32,
+    top: i32,
+
+    // State
+    target_hzoom_ratio: f64,
+    target_hoffset: f64,
+    playback_pos: f64,
+
+    selection_start: i64,
+    selection_end: i64,
+    selecting: bool,
+
+    // Playback
+    playback_idx: i64,
+    is_playing: bool,
+
+    h_offset: f64,
+    h_zoom_ratio: f64,
+
+    display_mins: Vec<i16>,
+    display_maxes: Vec<i16>,
+
+    // Data
+    sound: Option<Sound>,
+
+    // Misc
+    can_sleep_hint: bool,
+}
+impl SoundWidget {
+    fn new() -> Self {
+        Self {
+            width: 20,
+            height: 20,
+            left: 0,
+            top: 0,
+            target_hzoom_ratio: -1.0,
+            target_hoffset: 0.0,
+            playback_pos: -1.0,
+            selection_start: -1,
+            selection_end: -1,
+            selecting: false,
+            playback_idx: 0,
+            is_playing: false,
+            h_offset: 0.0,
+            h_zoom_ratio: -1.0,
+            display_mins: vec![],
+            display_maxes: vec![],
+            sound: None,
+            can_sleep_hint: false,
+        }
+    }
+    fn set_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.left = x;
+        self.top = y;
+        if w != self.width || h != self.height {
+            self.width = w;
+            self.height = h;
+            self.display_mins = vec![0; self.width.max(1) as usize];
+            self.display_maxes = vec![0; self.width.max(1) as usize];
+        }
+    }
+    fn open_wav(&mut self, path: &str) -> Result<()> {
+        let s = Sound::load_wav(path)?;
+        self.sound = Some(s);
+        self.h_offset = 0.0;
+        self.target_hoffset = 0.0;
+        self.h_zoom_ratio = -1.0;
+        self.target_hzoom_ratio = -1.0;
+        self.playback_pos = -1.0;
+        self.selection_start = -1;
+        self.selection_end = -1;
+        self.playback_idx = 0;
+        self.is_playing = false;
+        Ok(())
+    }
+    fn open_mp3_data(&mut self, mp3_data: &[u8]) -> Result<()> {
+        let s = Sound::load_mp3(mp3_data)?;
+        self.sound = Some(s);
+        self.h_offset = 0.0;
+        self.target_hoffset = 0.0;
+        self.h_zoom_ratio = -1.0;
+        self.target_hzoom_ratio = -1.0;
+        self.playback_pos = -1.0;
+        self.selection_start = -1;
+        self.selection_end = -1;
+        self.playback_idx = 0;
+        self.is_playing = false;
+        Ok(())
+    }
+    
+    fn open_synthetic(&mut self) {
+        // 2 seconds stereo test tone @ 44100, L=440Hz, R=660Hz
+        let sr = 44100u32;
+        let frames = (2.0 * sr as f32) as usize;
+        let mut sound = Sound::new();
+        sound.num_channels = 2;
+        sound.sample_rate = sr;
+        sound.channels = vec![
+            SoundChannel { blocks: vec![] },
+            SoundChannel { blocks: vec![] },
+        ];
+        for ch in 0..2 {
+            let mut written = 0usize;
+            while written < frames {
+                let mut b = SampleBlock::new();
+                let mut i = 0usize;
+                while i < SampleBlock::MAX_SAMPLES && written + i < frames {
+                    let t = (written + i) as f32 / sr as f32;
+                    let freq = if ch == 0 { 440.0 } else { 660.0 };
+                    let val = (t * 2.0 * PI * freq).sin() * 0.6;
+                    b.samples[i] = (val * SAMPLE_MAX_V as f32) as i16;
+                    i += 1;
+                }
+                b.len = i;
+                b.recalc_luts();
+                sound.channels[ch].blocks.push(b);
+                written += i;
+            }
+        }
+        self.sound = Some(sound);
+        self.h_offset = 0.0;
+        self.target_hoffset = 0.0;
+        self.h_zoom_ratio = -1.0;
+        self.target_hzoom_ratio = -1.0;
+        self.playback_pos = -1.0;
+        self.selection_start = -1;
+        self.selection_end = -1;
+        self.playback_idx = 0;
+        self.is_playing = false;
     }
 
-    Ok(PcmData { samples: all_samples, sample_rate })
+    fn nearly_equal(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    fn is_mouse_in_bounds(&self, input: &InputState) -> bool {
+        let x = input.mouse_x;
+        let y = input.mouse_y;
+        x >= self.left
+            && x < self.left + self.width
+            && y >= self.top
+            && y < self.top + self.height
+    }
+
+    fn get_sample_index_from_screen_pos(&mut self, screen_x: i32) -> i64 {
+        if let Some(snd) = &mut self.sound {
+            let mut rv = self.h_offset + (screen_x - self.left) as f64 * self.h_zoom_ratio + 0.5;
+            if rv < 0.0 {
+                rv = 0.0;
+            } else {
+                let len = snd.get_length() as f64;
+                if rv >= len {
+                    rv = len - 1.0;
+                }
+            }
+            rv as i64
+        } else {
+            0
+        }
+    }
+    fn get_screen_pos_from_sample_index(&self, sample_idx: i64) -> f64 {
+        self.left as f64 + ((sample_idx as f64) - self.h_offset) / self.h_zoom_ratio
+    }
+
+    fn advance_selection(&mut self, input: &mut InputState) {
+        if self.is_mouse_in_bounds(input) && input.lmb_clicked {
+            self.selection_start = self.get_sample_index_from_screen_pos(input.mouse_x);
+            self.selection_end = -1;
+            self.selecting = true;
+        }
+        if self.selecting {
+            if input.lmb {
+                self.selection_end = self.get_sample_index_from_screen_pos(input.mouse_x);
+                self.can_sleep_hint = false;
+            } else {
+                self.selecting = false;
+            }
+        }
+    }
+
+    fn advance_playback_pos(&mut self, dt: f32) {
+        if self.playback_idx < 0 {
+            return;
+        }
+        let pix_dist =
+            ((self.playback_idx as f64) - self.playback_pos).abs() / self.h_zoom_ratio;
+        if Self::nearly_equal(pix_dist, 0.0) {
+            return;
+        }
+        self.can_sleep_hint = false;
+        if dt > 0.1 {
+            self.playback_pos = self.playback_idx as f64;
+        } else {
+            for _ in 0..10 {
+                let damping = (dt as f64) * 4.0;
+                self.playback_pos =
+                    (self.playback_idx as f64) * damping + self.playback_pos * (1.0 - damping);
+            }
+        }
+    }
+
+    fn render_marker(&self, bmp: &mut Bitmap, sample_idx: i64, col: Colour) {
+        let x = self.get_screen_pos_from_sample_index(sample_idx);
+        let frac = x - x.floor();
+        let gamma = 0.75_f32;
+
+        let mut c = col;
+        c.a = ((col.a as f32) * (1.0 - frac as f32).powf(gamma)).min(255.0) as u8;
+        bmp.vline(x.floor() as i32, self.top, self.height, c);
+
+        let mut c2 = col;
+        c2.a = ((col.a as f32) * (frac as f32).powf(gamma)).min(255.0) as u8;
+        bmp.vline(x.ceil() as i32, self.top, self.height, c2);
+    }
+
+    fn render_waveform(&mut self, bmp: &mut Bitmap, v_zoom_ratio: f64) {
+        let sound_colour = colour(52, 152, 219);
+        if self.sound.is_none() {
+            return;
+        }
+        let sref = self.sound.as_ref().unwrap();
+        let channel_height = self.height / (sref.num_channels as i32).max(1);
+
+        for chan_idx in 0..sref.num_channels {
+            let ch = &sref.channels[chan_idx];
+            // Fill mins/maxes for screen
+            ch.calc_display_data(
+                self.h_offset as i64,
+                &mut self.display_mins,
+                &mut self.display_maxes,
+                self.width as usize,
+                self.h_zoom_ratio,
+            );
+
+            let y_mid =
+                self.top + channel_height * (chan_idx as i32) + channel_height / 2;
+
+            for x in 0..self.width {
+                let max = self.display_maxes[x as usize];
+                let min = self.display_mins[x as usize];
+                let vline_len = ((max as f64 - min as f64) * v_zoom_ratio).ceil() as i32;
+                let y = (y_mid as f64 - (max as f64) * v_zoom_ratio).ceil() as i32;
+                if vline_len == 0 {
+                    bmp.put_pix(self.left + x, y, sound_colour);
+                } else {
+                    bmp.vline(self.left + x, y, vline_len, sound_colour);
+                }
+            }
+
+            // Mid-lines for reference
+            bmp.hline(
+                self.left,
+                y_mid,
+                self.width,
+                colour_a(255, 255, 255, 60),
+            );
+            bmp.hline(
+                self.left,
+                y_mid + (32767.0 * v_zoom_ratio) as i32,
+                self.width,
+                colour_a(255, 255, 255, 60),
+            );
+        }
+    }
+
+    fn render_selection(&self, bmp: &mut Bitmap) {
+        let col = colour_a(255, 40, 59, 63);
+        if self.selection_start < 0 {
+            return;
+        }
+        if self.selection_end >= 0 {
+            let mut s = self.selection_start;
+            let mut e = self.selection_end;
+            if e < s {
+                std::mem::swap(&mut s, &mut e);
+            }
+            let x1 = self.get_screen_pos_from_sample_index(s);
+            let x2 = self.get_screen_pos_from_sample_index(e);
+            bmp.rect_fill(x1, self.top, x2 - x1 + 1.0, self.height, col);
+        } else {
+            self.render_marker(bmp, self.selection_start, col);
+        }
+    }
+
+    fn advance(&mut self, input: &mut InputState, mut dt: f32) {
+        // Pull immutable facts we need without borrowing `self` across calls.
+        let (total_len, sample_rate) = if let Some(s) = self.sound.as_ref() {
+            let len = if let Some(first) = s.channels.get(0) {
+                first.get_length() as i64
+            } else {
+                0
+            };
+            (len, s.sample_rate)
+        } else {
+            // Default values when no sound is loaded
+            (44100 * 10, 44100) // 10 seconds of samples at 44100 Hz
+        };
+
+        if self.h_zoom_ratio < 0.0 {
+            // Initialize zoom ratio to fit entire waveform
+            self.h_zoom_ratio = (total_len as f64) / (self.width as f64);
+            self.target_hzoom_ratio = self.h_zoom_ratio;
+        }
+
+        // Playback advance (simulate audio system) if playing and sound is loaded
+        if self.is_playing && self.sound.is_some() {
+            self.playback_idx += (sample_rate as f32 * dt) as i64;
+            if self.playback_idx >= total_len {
+                self.playback_idx = total_len - 1;
+                self.is_playing = false;
+            }
+        }
+
+        self.advance_selection(input);
+
+        let h_zoom_before = self.h_zoom_ratio;
+        let max_hoffset =
+            total_len as f64 - (self.width as f64) * self.h_zoom_ratio;
+        if max_hoffset < 0.0 { /* computed value never read afterward; just keep flow */ }
+
+        // Avoid "first frame after sleep" giant dt; we always run continuously, but clamp
+        if self.can_sleep_hint {
+            dt = dt.min(0.01);
+        }
+        self.can_sleep_hint = true; // assume sleep OK unless input flips it
+
+        // Mouse input: wheel zoom steps
+        const ZOOM_INCREMENT: f64 = 1.3;
+        if input.mouse_vel_z_steps < 0 {
+            for _ in 0..(-input.mouse_vel_z_steps) {
+                self.target_hzoom_ratio *= ZOOM_INCREMENT;
+            }
+            self.can_sleep_hint = false;
+        } else if input.mouse_vel_z_steps > 0 {
+            for _ in 0..input.mouse_vel_z_steps {
+                self.target_hzoom_ratio /= ZOOM_INCREMENT;
+            }
+            self.can_sleep_hint = false;
+        }
+
+        // Trackpad/mouse horizontal scroll -> pan
+        // (two-finger horizontal swipe on macOS/Windows touchpads)
+        if input.wheel_pan_x.abs() > 0.0 {
+            // Move the view by delta * samples_per_pixel
+            self.target_hoffset -= input.wheel_pan_x * self.h_zoom_ratio;
+            self.can_sleep_hint = false;
+        }
+
+        // Middle or right mouse drag pan
+        if input.mmb || input.rmb {
+            self.h_offset -= input.mouse_vel_x * self.h_zoom_ratio;
+            self.target_hoffset = self.h_offset - input.mouse_vel_x * self.h_zoom_ratio;
+            self.can_sleep_hint = false;
+        } else if input.mmb_unclicked {
+            self.target_hoffset -= input.mouse_vel_x * self.h_zoom_ratio * 50.0;
+        }
+
+        // LMB click sets playback index
+        if input.lmb_clicked && self.is_mouse_in_bounds(input) {
+            self.playback_idx = self.get_sample_index_from_screen_pos(input.mouse_x);
+            self.playback_pos = self.playback_idx as f64;
+            self.can_sleep_hint = false;
+        }
+
+        // Keyboard input
+        let key_zoom_increment = 1.0 + 1.3 * (dt as f64);
+        if input.key(KeyCode::ArrowUp) {
+            self.target_hzoom_ratio /= key_zoom_increment;
+            self.can_sleep_hint = false;
+        }
+        if input.key(KeyCode::ArrowDown) {
+            self.target_hzoom_ratio *= key_zoom_increment;
+            self.can_sleep_hint = false;
+        }
+        if input.key_down(KeyCode::PageUp) {
+            self.target_hzoom_ratio /= key_zoom_increment * 8.0;
+            self.can_sleep_hint = false;
+        }
+        if input.key_down(KeyCode::PageDown) {
+            self.target_hzoom_ratio *= key_zoom_increment * 8.0;
+            self.can_sleep_hint = false;
+        }
+
+        let key_h_scroll_impulse = 1000.0 * self.h_zoom_ratio * (dt as f64);
+        if input.key(KeyCode::ArrowLeft) {
+            self.target_hoffset -= key_h_scroll_impulse;
+            self.can_sleep_hint = false;
+        }
+        if input.key(KeyCode::ArrowRight) {
+            self.target_hoffset += key_h_scroll_impulse;
+            self.can_sleep_hint = false;
+        }
+
+        if input.key_down(KeyCode::Home) {
+            self.target_hoffset = 0.0;
+            self.can_sleep_hint = false;
+        } else if input.key_down(KeyCode::End) {
+            let samples_on_screen = (self.width as f64) * self.h_zoom_ratio;
+            self.target_hoffset = total_len as f64 - samples_on_screen;
+            self.can_sleep_hint = false;
+        }
+
+        if input.key_down(KeyCode::Space) {
+            self.is_playing = !self.is_playing;
+            self.can_sleep_hint = false;
+        }
+
+        // Constraints
+        let max_zoom = total_len as f64 / (self.width as f64);
+        if self.target_hzoom_ratio > max_zoom {
+            self.target_hzoom_ratio = max_zoom;
+        }
+        if self.target_hzoom_ratio < 1.0 {
+            self.target_hzoom_ratio = 1.0;
+        }
+
+        // Physics smoothing
+        let zoom_blend = (dt as f64) * 18.0;
+        self.h_zoom_ratio =
+            (1.0 - zoom_blend) * self.h_zoom_ratio + zoom_blend * self.target_hzoom_ratio;
+
+        {
+            let factor1 = 10.0 * (dt as f64);
+            let factor2 = 1.0 - factor1;
+            self.h_offset = factor2 * self.h_offset + factor1 * self.target_hoffset;
+        }
+
+        // Zoom anchoring correction
+        {
+            let num_visible = (self.width as f64) * h_zoom_before;
+            let mut keep_thing = (self.selection_start as f64 - self.h_offset) / num_visible;
+            if keep_thing < 0.0 || keep_thing > 1.0 {
+                // fallback to middle
+                keep_thing = 0.5;
+            }
+            let delta = h_zoom_before / self.h_zoom_ratio;
+            let tmp = if delta < 1.0 {
+                let mut t = (delta - 1.0) * num_visible;
+                t *= keep_thing / delta;
+                t
+            } else {
+                let mut t = -((1.0 - delta) * num_visible);
+                t *= keep_thing / delta;
+                t
+            };
+            self.target_hoffset += tmp;
+            self.h_offset += tmp;
+        }
+
+        // Enforce constraints (again)
+        let mut max_hoffset =
+            total_len as f64 - (self.width as f64) * self.h_zoom_ratio;
+        if max_hoffset < 0.0 {
+            max_hoffset = 0.0;
+        }
+        self.h_offset = self.h_offset.clamp(0.0, max_hoffset);
+        self.target_hoffset = self.target_hoffset.clamp(0.0, max_hoffset);
+        if self.h_zoom_ratio < 1.0 {
+            self.h_zoom_ratio = 1.0;
+        }
+
+        if !Self::nearly_equal(self.h_zoom_ratio, self.target_hzoom_ratio)
+            || !Self::nearly_equal(self.h_offset, self.target_hoffset)
+        {
+            self.can_sleep_hint = false;
+        }
+
+        self.advance_playback_pos(dt);
+    }
+
+    fn render(&mut self, bmp: &mut Bitmap) {
+        if self.sound.is_none() {
+            return;
+        }
+        let (total_len, num_channels) = {
+            let s = self.sound.as_ref().unwrap();
+            let len = if let Some(first) = s.channels.get(0) {
+                first.get_length() as i64
+            } else { 0 };
+            (len, s.num_channels)
+        };
+        if self.h_zoom_ratio < 0.0 {
+            self.h_zoom_ratio = (total_len as f64) / (self.width as f64);
+            self.target_hzoom_ratio = self.h_zoom_ratio;
+        }
+
+        let v_zoom_ratio = (self.height as f64) / (65536.0 * (num_channels as f64));
+        self.render_waveform(bmp, v_zoom_ratio);
+        self.render_selection(bmp);
+        if self.playback_idx > 0 {
+            self.render_marker(bmp, self.playback_pos as i64, colour_a(255, 255, 255, 90));
+        }
+    }
 }
 
-// ==================== WGPU RENDERING STATE ====================
+/// ------------------------------ WGPU setup --------------------------------
 
-const VERTEX_SHADER: &str = r#"
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VsOut {
+    pos: [f32; 4],
+    uv: [f32; 2],
+}
+
+const FS_SHADER: &str = r#"
+@group(0) @binding(0) var tex0: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
 @vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
-    // Create a fullscreen quad using two triangles
-    var pos = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0), // Bottom left
-        vec2<f32>( 1.0, -1.0), // Bottom right
-        vec2<f32>(-1.0,  1.0), // Top left
-        vec2<f32>( 1.0, -1.0), // Bottom right
-        vec2<f32>( 1.0,  1.0), // Top right
-        vec2<f32>(-1.0,  1.0)  // Top left
+fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0)
     );
-
-    return vec4<f32>(pos[vertex_index], 0.0, 1.0);
-}
-"#;
-
-const LOADING_FRAGMENT_SHADER: &str = r#"
-@group(0) @binding(0) var<uniform> state: RenderState;
-
-struct RenderState {
-    time: f32,
-    mode: f32, // 0.0 = loading, 1.0 = waveform
-    sample_count: f32,
-    lod_count: f32,
-    scroll_offset: f32,
-    zoom_level: f32,
-    viewport_width: f32,
-    viewport_height: f32,
-    // keep std140-ish alignment; pad to 48 bytes total
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-    _pad3: f32,
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 2.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(2.0, 0.0)
+    );
+    var out: VSOut;
+    out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
 }
 
 @fragment
-fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let vp = vec2<f32>(state.viewport_width, state.viewport_height);
-    let center = vp * 0.5;
-
-    if state.mode < 0.5 {
-        // Loading mode - pulsing dot
-        let dist = length(position.xy - center);
-        let pulse = sin(state.time * 3.0) * 0.5 + 0.5;
-        let intensity = max(0.0, 1.0 - dist / 100.0) * pulse;
-        return vec4<f32>(0.2, 0.4, 0.8, 1.0) * intensity + vec4<f32>(0.1, 0.1, 0.2, 1.0);
-    } else {
-        // Waveform mode - render actual waveform envelope data
-        let x_norm = position.x / vp.x;
-        let y_norm = position.y / vp.y;
-
-        // Apply horizontal scrolling and zoom
-        let scroll_normalized = state.scroll_offset / state.sample_count;
-        let x_scrolled = x_norm / state.zoom_level + scroll_normalized;
-        
-        // Check if we're outside the waveform bounds  
-        if x_scrolled < 0.0 || x_scrolled > 1.0 {
-            return vec4<f32>(0.03, 0.03, 0.06, 1.0); // Background color
-        }
-
-        // Calculate which LOD bin we're sampling based on screen position
-        let samples_per_pixel = (state.sample_count / state.zoom_level) / vp.x;
-        let lod_level = min(floor(log2(samples_per_pixel / 8.0)), state.lod_count - 1.0);
-
-        // Simple waveform rendering - we'll use the sample count info to create variation
-        // This simulates sampling from the actual LOD data
-        let bin_index = x_scrolled * (state.sample_count / pow(2.0, lod_level)) / 8.0; // 8 is base bin size
-
-        // Sample the waveform data based on screen position
-        // Use a more realistic envelope that reflects actual audio characteristics
-        let envelope_factor = sin(bin_index * 0.02) * cos(bin_index * 0.07) * sin(bin_index * 0.03);
-        let decay_factor = 1.0 - x_norm * 0.3; // Simulate audio decay over time
-        let amplitude = 0.4 * decay_factor * (0.8 + 0.4 * envelope_factor);
-
-        let wave_min = -amplitude;
-        let wave_max = amplitude;
-
-        // Convert to screen coordinates
-        let center_y = 0.5;
-        let wave_top = center_y - wave_max * 0.4;
-        let wave_bottom = center_y - wave_min * 0.4;
-
-        // Check if we're inside the waveform envelope
-        if y_norm >= wave_top && y_norm <= wave_bottom {
-            // Inside waveform envelope
-            let intensity = 1.0 - abs(y_norm - center_y) / abs(wave_max * 0.4);
-            return vec4<f32>(0.2 + 0.4 * intensity, 0.6 + 0.3 * intensity, 0.8, 1.0);
-        } else {
-            // Outside envelope - check distance for anti-aliasing
-            let dist_to_envelope = min(abs(y_norm - wave_top), abs(y_norm - wave_bottom));
-            if dist_to_envelope < 0.01 {
-                let edge_intensity = 1.0 - dist_to_envelope / 0.01;
-                return vec4<f32>(0.1, 0.3, 0.5, edge_intensity * 0.8);
-            } else {
-                // Background with subtle grid
-                let grid_x = sin(position.x * 0.05) * 0.02;
-                let grid_y = sin(position.y * 0.1) * 0.02;
-                return vec4<f32>(0.03, 0.03, 0.06, 1.0) + vec4<f32>(grid_x, grid_x, grid_y, 0.0);
-            }
-        }
-    }
+fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+    return textureSample(tex0, samp, in.uv);
 }
 "#;
 
-
-/// Application state for waveform rendering
-pub struct WaveformState {
+struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    size: winit::dpi::PhysicalSize<u32>,
 
-    // Loading state
-    loading_pipeline: wgpu::RenderPipeline,
-    loading_bind_group: wgpu::BindGroup,
-    state_buffer: wgpu::Buffer,
+    pipeline: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
 
-    // Data
-    signal: Option<Signal>,
-    is_loading: bool,
-    start_time: std::time::Instant,
-    window: &'static Window,
-    
-    // Scrolling state
-    scroll_offset: f32, // Position in samples
-    zoom_level: f32,    // 1.0 = fit to window, >1.0 = zoomed in
-    mouse_pressed: bool,
-    last_mouse_pos: Option<(f32, f32)>,
+    texture: wgpu::Texture,
+    texture_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    bind_group: wgpu::BindGroup,
+
+    size: PhysicalSize<u32>,
 }
-
-impl WaveformState {
-    async fn new(window: &'static Window) -> Result<Self> {
+impl Gpu {
+    async fn new(window: std::sync::Arc<Window>) -> Result<Self> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
-        let surface = instance.create_surface(window)?;
+        let instance = wgpu::Instance::default();
+        let surface = instance.create_surface(window.clone())?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: Some(&surface),
+                power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
+                compatible_surface: Some(&surface),
             })
-            .await
-            .ok_or_else(|| anyhow!("Failed to find adapter"))?;
-
+            .await?;
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
+                    label: Some("device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                    label: None,
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+                    memory_hints: Default::default(),
+                    ..Default::default()
                 },
-                None,
             )
             .await?;
-
-        let surface_caps = surface.get_capabilities(&adapter);
-        let surface_format = surface_caps
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
             .formats
             .iter()
             .find(|f| f.is_srgb())
             .copied()
-            .unwrap_or(surface_caps.formats[0]);
+            .unwrap_or(caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
-            width: size.width,
-            height: size.height,
-            present_mode: surface_caps.present_modes[0],
-            alpha_mode: surface_caps.alpha_modes[0],
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
 
-        // Create loading pipeline
-        let (loading_pipeline, loading_bind_group, state_buffer) =
-            Self::create_loading_pipeline(&device, surface_format)?;
-
-
-        Ok(Self {
-            surface, device, queue, config, size,
-            loading_pipeline, loading_bind_group, state_buffer,
-            signal: None,
-            is_loading: true,
-            start_time: std::time::Instant::now(),
-            window,
-            scroll_offset: 0.0,
-            zoom_level: 1.0,
-            mouse_pressed: false,
-            last_mouse_pos: None,
-        })
-    }
-
-    fn create_loading_pipeline(
-        device: &wgpu::Device,
-        surface_format: wgpu::TextureFormat,
-    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Buffer)> {
-        let state_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Render State Buffer"),
-            // 12 f32 = 48 bytes (time,mode,sample_count,lod_count,scroll,zoom,viewport_w,viewport_h,pad,pad,pad,pad)
-            size: 48,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fs shader"),
+            source: wgpu::ShaderSource::Wgsl(FS_SHADER.into()),
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Loading Bind Group Layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bind layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Loading Bind Group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: state_buffer.as_entire_binding(),
-            }],
-        });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pipeline layout"),
+                bind_group_layouts: &[&bind_layout],
+                push_constant_ranges: &[],
+            });
 
-        let vertex_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Loading Vertex Shader"),
-            source: wgpu::ShaderSource::Wgsl(VERTEX_SHADER.into()),
-        });
-
-        let fragment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Loading Fragment Shader"),
-            source: wgpu::ShaderSource::Wgsl(LOADING_FRAGMENT_SHADER.into()),
-        });
-
-        let render_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Loading Render Pipeline Layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Loading Render Pipeline"),
-            layout: Some(&render_pipeline_layout),
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pipeline"),
+            layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &vertex_shader,
-                entry_point: "vs_main",
+                module: &shader,
+                entry_point: Some("vs_main"),
                 buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &fragment_shader,
-                entry_point: "fs_main",
+                module: &shader,
+                entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: 1,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
+            multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
         });
 
-        Ok((render_pipeline, bind_group, state_buffer))
+        // Create initial texture matching window size
+        let (texture, texture_view, sampler, bind_group) =
+            Self::create_texture_bindables(&device, &bind_layout, size.width, size.height)?;
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            bind_layout,
+            texture,
+            texture_view,
+            sampler,
+            bind_group,
+            size,
+        })
     }
 
-
-
-    fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
-        if new_size.width > 0 && new_size.height > 0 {
-            self.size = new_size;
-            self.config.width = new_size.width;
-            self.config.height = new_size.height;
-            self.surface.configure(&self.device, &self.config);
-        }
-    }
-
-    fn handle_scroll(&mut self, delta: f32) {
-        if let Some(ref signal) = self.signal {
-            let scroll_speed = signal.total_samples as f32 * 0.01 / self.zoom_level;
-            self.scroll_offset += delta * scroll_speed;
-            
-            // Clamp scroll to valid range
-            let max_scroll = signal.total_samples as f32 - (signal.total_samples as f32 / self.zoom_level);
-            self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll.max(0.0));
-        }
-    }
-
-    fn handle_zoom(&mut self, delta: f32, mouse_x: Option<f32>) {
-        if let Some(ref signal) = self.signal {
-            let old_zoom = self.zoom_level;
-            let zoom_factor = 1.0 + delta * 0.1;
-            self.zoom_level = (self.zoom_level * zoom_factor).clamp(0.1, 50.0);
-            
-            // Adjust scroll to zoom around mouse position if provided
-            if let Some(mouse_x) = mouse_x {
-                let mouse_relative = mouse_x / self.size.width as f32;
-                let old_sample_at_mouse = self.scroll_offset + (signal.total_samples as f32 / old_zoom) * mouse_relative;
-                let new_sample_at_mouse = self.scroll_offset + (signal.total_samples as f32 / self.zoom_level) * mouse_relative;
-                self.scroll_offset += old_sample_at_mouse - new_sample_at_mouse;
-                
-                // Clamp scroll after zoom
-                let max_scroll = signal.total_samples as f32 - (signal.total_samples as f32 / self.zoom_level);
-                self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll.max(0.0));
-            }
-        }
-    }
-
-    fn handle_mouse_drag(&mut self, delta_x: f32) {
-        if let Some(ref signal) = self.signal {
-            let drag_speed = (signal.total_samples as f32 / self.zoom_level) / self.size.width as f32;
-            self.scroll_offset -= delta_x * drag_speed;
-            
-            // Clamp scroll to valid range
-            let max_scroll = signal.total_samples as f32 - (signal.total_samples as f32 / self.zoom_level);
-            self.scroll_offset = self.scroll_offset.clamp(0.0, max_scroll.max(0.0));
-        }
-    }
-
-    fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
-        let elapsed = self.start_time.elapsed().as_secs_f32();
-
-        // Prepare render state uniform data
-        let mode = if self.is_loading { 0.0 } else { 1.0 };
-        let (sample_count, lod_count) = if let Some(ref signal) = self.signal {
-            (signal.total_samples as f32, signal.lods.len() as f32)
-        } else {
-            (0.0, 0.0)
-        };
-
-        let vw = self.size.width as f32;
-        let vh = self.size.height as f32;
-        // keep array length = 12 (48 bytes)
-        let state_data = [
-            elapsed,
-            mode,
-            sample_count,
-            lod_count,
-            self.scroll_offset,
-            self.zoom_level,
-            vw,
-            vh,
-            0.0, // pad
-            0.0, // pad
-            0.0, // extra pad (safe for future use)
-            0.0, // extra pad
-        ];
-        self.queue.write_buffer(&self.state_buffer, 0, bytemuck::cast_slice(&state_data));
-
-        // Log render state periodically
-        if (elapsed * 2.0) as i32 % 5 == 0 && (elapsed * 10.0) as i32 % 10 < 2 {
-            if self.is_loading {
-                println!("🔄 Rendering loading state... (elapsed: {:.1}s)", elapsed);
-            } else if self.signal.is_some() {
-                println!("🎵 Rendering waveform... (samples: {}, LODs: {}, scroll: {:.1}, zoom: {:.1}x, elapsed: {:.1}s)",
-                        sample_count as u32, lod_count as u32, self.scroll_offset, self.zoom_level, elapsed);
-            }
-        }
-
-        let output = self.surface.get_current_texture()?;
-        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Render Encoder"),
+    fn create_texture_bindables(
+        device: &wgpu::Device,
+        bind_layout: &wgpu::BindGroupLayout,
+        w: u32,
+        h: u32,
+    ) -> Result<(wgpu::Texture, wgpu::TextureView, wgpu::Sampler, wgpu::BindGroup)> {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas tex"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
         });
+        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bind group"),
+            layout: bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Ok((texture, texture_view, sampler, bind_group))
+    }
 
-        {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.02, g: 0.02, b: 0.05, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
+    fn resize(&mut self, new_size: PhysicalSize<u32>) -> Result<()> {
+        if new_size.width > 0 && new_size.height > 0 {
+            // Clamp to maximum texture size (2048)
+            let clamped_width = new_size.width.min(2048);
+            let clamped_height = new_size.height.min(2048);
+            self.size = PhysicalSize::new(clamped_width, clamped_height);
+            self.config.width = clamped_width;
+            self.config.height = clamped_height;
+            self.surface.configure(&self.device, &self.config);
+
+            let (tex, view, samp, bg) = Self::create_texture_bindables(
+                &self.device,
+                &self.bind_layout,
+                new_size.width,
+                new_size.height,
+            )?;
+            self.texture = tex;
+            self.texture_view = view;
+            self.sampler = samp;
+            self.bind_group = bg;
+        }
+        Ok(())
+    }
+
+    fn upload_bitmap(&self, bmp: &Bitmap) {
+        let size = wgpu::Extent3d {
+            width: bmp.width.max(1),
+            height: bmp.height.max(1),
+            depth_or_array_layers: 1,
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bmp.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * bmp.width),
+                rows_per_image: Some(bmp.height),
+            },
+            size,
+        );
+    }
+
+    fn render(&self) -> Result<()> {
+        let frame = self
+            .surface
+            .get_current_texture()
+            .map_err(|e| anyhow!("get_current_texture: {e}"))?;
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("encoder"),
             });
 
-            if self.is_loading {
-                render_pass.set_pipeline(&self.loading_pipeline);
-                render_pass.set_bind_group(0, &self.loading_bind_group, &[]);
-            } else {
-                render_pass.set_pipeline(&self.loading_pipeline); // Use loading for now
-                render_pass.set_bind_group(0, &self.loading_bind_group, &[]);
-            }
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rpass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
 
-            render_pass.draw(0..6, 0..1);
-        }
+        rpass.set_pipeline(&self.pipeline);
+        rpass.set_bind_group(0, &self.bind_group, &[]);
+        rpass.draw(0..3, 0..1);
+        drop(rpass);
 
-        self.queue.submit(std::iter::once(encoder.finish()));
-        output.present();
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
         Ok(())
     }
 }
 
+/// ------------------------------ App State ---------------------------------
+
 struct App {
-    state: Option<WaveformState>,
-    shift_down: bool,
+    window: Option<std::sync::Arc<Window>>,
+    gpu: Option<Gpu>,
+    bmp: Bitmap,
+    widget: SoundWidget,
+    input: InputState,
+    last_frame: Instant,
+}
+impl App {
+    fn new() -> Self {
+        Self {
+            window: None,
+            gpu: None,
+            bmp: Bitmap::new(1, 1),
+            widget: SoundWidget::new(),
+            input: InputState::new(),
+            last_frame: Instant::now(),
+        }
+    }
 }
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        #[allow(unused_mut)]
-        let mut window_attributes = Window::default_attributes()
-            .with_title("")
-            .with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0));
-
-        #[cfg(target_os = "macos")]
-        {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            window_attributes = window_attributes
-                .with_titlebar_transparent(true)
-                .with_fullsize_content_view(true);
+        if self.window.is_some() {
+            return;
         }
+        env_logger::init();
 
-        let window = event_loop
-            .create_window(window_attributes)
-            .unwrap();
-        let window: &'static Window = Box::leak(Box::new(window));
+        let window = std::sync::Arc::new(event_loop
+            .create_window(Window::default_attributes().with_title("Sound Shovel (wgpu)"))
+            .expect("create window"));
+        let size = window.inner_size();
 
-        println!("🪟 Creating waveform state...");
-        let state = pollster::block_on(WaveformState::new(window)).unwrap();
-        println!("✅ Waveform state created successfully");
+        self.bmp = Bitmap::new(size.width.max(1), size.height.max(1));
+        self.widget.set_rect(0, 0, size.width as i32, size.height as i32);
 
-        self.state = Some(state);
-
-        // Start loading waveform - for now we'll create a test signal and simulate loading
-        println!("🚀 Creating test signal for immediate use...");
-        if let Some(ref mut state) = self.state {
-            let test_pcm = synth_test_signal(44100, 2.0);
-            match Signal::from_pcm(&test_pcm, 44100) {
-                Ok(signal) => {
-                    println!("✅ Test signal created with {} samples", signal.total_samples);
-                    println!("📈 Signal has {} LOD levels", signal.lods.len());
-
-                    // Store the signal and mark as not loading after 3 seconds
-                    state.signal = Some(signal);
-
-                    // For now, immediately switch to waveform rendering
-                    println!("🎯 Switching to waveform rendering mode");
-                    state.is_loading = false;
+        // Try to load from command line argument first
+        let wav_path = env::args().nth(1);
+        let mut loaded = false;
+        
+        if let Some(path) = wav_path {
+            // Check if it's a URL or a file path
+            if path.starts_with("http://") || path.starts_with("https://") {
+                println!("Loading MP3 from URL: {}", path);
+                match fetch_mp3_from_cdn(&path) {
+                    Ok(mp3_data) => {
+                        match self.widget.open_mp3_data(&mp3_data) {
+                            Ok(_) => {
+                                info!("Loaded MP3 from CDN");
+                                loaded = true;
+                            }
+                            Err(e) => {
+                                warn!("Failed to decode MP3: {}", e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to fetch MP3 from CDN: {}", e);
+                    }
                 }
-                Err(e) => println!("❌ Failed to create test signal: {:?}", e),
+            } else {
+                // Try to load as WAV file
+                match self.widget.open_wav(&path) {
+                    Ok(_) => {
+                        info!("Loaded WAV: {}", path);
+                        loaded = true;
+                    }
+                    Err(e) => {
+                        warn!("Failed to open WAV '{}': {}", path, e);
+                    }
+                }
             }
         }
+        
+        // If nothing loaded yet, try the demo MP3
+        if !loaded {
+            println!("Loading demo MP3 from CDN...");
+            let demo_url = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3";
+            match fetch_mp3_from_cdn(demo_url) {
+                Ok(mp3_data) => {
+                    match self.widget.open_mp3_data(&mp3_data) {
+                        Ok(_) => {
+                            println!("✅ Loaded demo MP3 successfully!");
+                            loaded = true;
+                        }
+                        Err(e) => {
+                            warn!("Failed to decode demo MP3: {}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to fetch demo MP3: {}", e);
+                }
+            }
+        }
+        
+        // Final fallback to synthetic tone
+        if !loaded {
+            println!("Falling back to synthetic test tone.");
+            self.widget.open_synthetic();
+        }
+
+        // Initialize GPU (async block-on)
+        let gpu = pollster::block_on(Gpu::new(window.clone())).expect("gpu init");
+        self.window = Some(window);
+        self.gpu = Some(gpu);
+        self.last_frame = Instant::now();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
-        let state = self.state.as_mut().unwrap();
-        if window_id != state.window.id() { return; }
-
+    fn window_event(&mut self, _: &ActiveEventLoop, _id: winit::window::WindowId, event: WindowEvent) {
+        if self.window.is_none() {
+            return;
+        }
+        let window = self.window.as_ref().unwrap();
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(physical_size) => state.resize(physical_size),
-            WindowEvent::RedrawRequested => {
-                match state.render() {
-                    Ok(_) => {}
-                    Err(wgpu::SurfaceError::Lost) => state.resize(state.size),
-                    Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
-                    Err(e) => eprintln!("{:?}", e),
-                }
+            WindowEvent::CloseRequested => {
+                window.request_redraw();
+                // Let outer loop exit when redrawn
             }
-            WindowEvent::MouseInput { state: button_state, button, .. } => {
-                if button == winit::event::MouseButton::Left {
-                    println!("🖱️ Mouse button event: {:?}", button_state);
-                    state.mouse_pressed = button_state == winit::event::ElementState::Pressed;
-                    if !state.mouse_pressed {
-                        state.last_mouse_pos = None;
-                    }
+            WindowEvent::Resized(new_size) => {
+                // Clamp to maximum texture size (2048)
+                let clamped_width = new_size.width.min(2048).max(1);
+                let clamped_height = new_size.height.min(2048).max(1);
+                let clamped_size = PhysicalSize::new(clamped_width, clamped_height);
+                
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.resize(clamped_size).ok();
                 }
+                self.bmp = Bitmap::new(clamped_width, clamped_height);
+                self.widget.set_rect(0, 0, clamped_width as i32, clamped_height as i32);
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let mut dt = now.duration_since(self.last_frame);
+                self.last_frame = now;
+                // Clamp dt to avoid huge jumps on resume
+                if dt > Duration::from_millis(50) {
+                    dt = Duration::from_millis(50);
+                }
+                let dtf = dt.as_secs_f32();
+
+                // Advance + Render to CPU bitmap
+                self.widget.advance(&mut self.input, dtf);
+                self.bmp.clear(colour(44, 51, 59));
+                self.widget.render(&mut self.bmp);
+
+                // Upload + present
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.upload_bitmap(&self.bmp);
+                    gpu.render().ok();
+                }
+
+                // IMPORTANT: consume one-shot inputs first, then clear them
+                self.input.end_frame();   // updates last mouse pos
+                // prepare *next* frame: clear wheel/click one-shots *after* using them
+                self.input.begin_frame();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let current_pos = (position.x as f32, position.y as f32);
-                
-                if state.mouse_pressed {
-                    if let Some(last_pos) = state.last_mouse_pos {
-                        let delta_x = current_pos.0 - last_pos.0;
-                        state.handle_mouse_drag(delta_x);
-                    }
+                self.input.on_cursor(position.x, position.y);
+                if (self.input.mmb || self.input.rmb) && self.window.is_some() {
+                    self.window.as_ref().unwrap().request_redraw();
                 }
-                state.last_mouse_pos = Some(current_pos);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.input.on_mouse_input(button, state.is_pressed());
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let scroll_delta = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
-                    winit::event::MouseScrollDelta::PixelDelta(delta) => delta.y as f32 * 0.01,
-                };
-                
-                if self.shift_down {
-                    println!("🔍 Shift+Wheel: Zooming by {:.2}", scroll_delta);
-                    state.handle_zoom(scroll_delta, None);
-                } else {
-                    state.handle_scroll(-scroll_delta);
+                self.input.on_wheel(delta);
+                // make zoom/pan feel immediate even if OS throttles redraws
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
                 }
             }
-            WindowEvent::ModifiersChanged(mods) => {
-                self.shift_down = mods.state().shift_key();
-            }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == winit::event::ElementState::Pressed {
-                    println!("⌨️ Keyboard event: {:?}", event.physical_key);
-                    match event.physical_key {
-                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::ArrowLeft) => {
-                            println!("⬅️ Scrolling left");
-                            state.handle_scroll(-1.0);
-                        }
-                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::ArrowRight) => {
-                            println!("➡️ Scrolling right");
-                            state.handle_scroll(1.0);
-                        }
-                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Equal) |  // '+' key
-                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::NumpadAdd) => {
-                            println!("🔍 Zooming in");
-                            state.handle_zoom(1.0, None);
-                        }
-                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Minus) |
-                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::NumpadSubtract) => {
-                            println!("🔍 Zooming out");
-                            state.handle_zoom(-1.0, None);
-                        }
-                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Digit0) => {
-                            println!("🔄 Resetting zoom and scroll");
-                            // Reset zoom and scroll
-                            state.zoom_level = 1.0;
-                            state.scroll_offset = 0.0;
-                        }
-                        _ => {}
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.input.on_key(code, event.state.is_pressed());
+                    if code == KeyCode::Escape && event.state.is_pressed() {
+                        // Quick exit
+                        std::process::exit(0);
                     }
                 }
             }
@@ -985,25 +1845,17 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = &self.state {
-            state.window.request_redraw();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
         }
     }
 }
 
-fn main() -> Result<()> {
-    env_logger::init();
-    println!("🌟 Starting Waveform Renderer application...");
+/// ------------------------------- main() -----------------------------------
 
-    let event_loop = EventLoop::new()?;
-    println!("🔄 Event loop created");
-
-    let mut app = App {
-        state: None,
-        shift_down: false,
-    };
-    println!("📱 App initialized, entering main loop...");
-
-    event_loop.run_app(&mut app)?;
-    Ok(())
+fn main() {
+    let event_loop = EventLoop::new().unwrap();
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App::new();
+    event_loop.run_app(&mut app).unwrap();
 }
