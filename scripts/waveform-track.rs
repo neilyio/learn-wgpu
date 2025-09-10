@@ -1201,6 +1201,12 @@ struct SoundWidget {
     display_mins: Vec<i16>,
     display_maxes: Vec<i16>,
 
+    // Dots layer (optional)
+    show_sample_dots: bool,
+    dot_base_radius_px: f32,  // minimum on-screen radius
+    dot_max_radius_px: f32,   // hard clamp even at extreme zoom
+    dots_enable_spp: f64,     // only draw dots when samples-per-pixel <= this
+
     // Data
     sound: Option<Sound>,
 
@@ -1229,6 +1235,10 @@ impl SoundWidget {
             h_zoom_ratio: -1.0,
             display_mins: vec![],
             display_maxes: vec![],
+            show_sample_dots: true,     // optional layer: on by default; press 'D' to toggle
+            dot_base_radius_px: 1.25,   // small but visible
+            dot_max_radius_px: 3.0,     // elegant cap
+            dots_enable_spp: 0.95,      // only when zoomed-in enough
             sound: None,
             can_sleep_hint: false,
         }
@@ -1506,6 +1516,10 @@ impl SoundWidget {
             self.is_playing = !self.is_playing;
             self.can_sleep_hint = false;
         }
+        if input.key_down(KeyCode::KeyD) {
+            self.show_sample_dots = !self.show_sample_dots;
+            self.can_sleep_hint = false;
+        }
 
         // Clamp zoom target to [MIN_SPP, max_spp]
         let max_spp = (total_len as f64) / (self.width as f64);
@@ -1583,6 +1597,19 @@ struct ColUniform {
     tint: [f32;4],       // 16 bytes - total = 32 bytes
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CircleInstance { cx: f32, cy: f32, r: f32, _pad: f32 }
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CircleUniform {
+    viewport: [f32;2],   // (w,h)
+    max_r: f32,          // safety clamp in-shader
+    _pad: f32,
+    tint: [f32;4],
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RectUniform {
@@ -1649,6 +1676,54 @@ fn vs_rect(@location(0) pos_px: vec2<f32>) -> VSOut {
 fn fs_rect(in: VSOut) -> @location(0) vec4<f32> { return in.color; }
 "#;
 
+const CIRCLE_WGSL: &str = r#"
+struct UC { viewport: vec2<f32>, max_r: f32, _pad: f32, tint: vec4<f32> };
+@group(0) @binding(0) var<uniform> U : UC;
+
+struct VSOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+}
+
+fn px_to_ndc(p: vec2<f32>) -> vec2<f32> {
+  let nx = (p.x / U.viewport.x) * 2.0 - 1.0;
+  let ny = 1.0 - (p.y / U.viewport.y) * 2.0;
+  return vec2<f32>(nx, ny);
+}
+
+@vertex
+fn vs_circle(@builtin(vertex_index) v: u32,
+             @location(0) cx: f32,
+             @location(1) cy: f32,
+             @location(2) r_in: f32) -> VSOut {
+  // 6 vertices per instance (two triangles)
+  var offs: vec2<f32>;
+  switch v {
+    case 0u: { offs = vec2<f32>(-1.0, -1.0); }
+    case 1u: { offs = vec2<f32>( 1.0, -1.0); }
+    case 2u: { offs = vec2<f32>( 1.0,  1.0); }
+    case 3u: { offs = vec2<f32>(-1.0, -1.0); }
+    case 4u: { offs = vec2<f32>( 1.0,  1.0); }
+    default:{ offs = vec2<f32>(-1.0,  1.0); }
+  }
+  let r = min(r_in, U.max_r);
+  let p = vec2<f32>(cx, cy) + offs * r;
+  var o: VSOut;
+  o.pos = vec4<f32>(px_to_ndc(p), 0.0, 1.0);
+  o.uv  = offs;          // -1..1 quad space for SDF
+  return o;
+}
+
+@fragment
+fn fs_circle(in: VSOut) -> @location(0) vec4<f32> {
+  let d  = length(in.uv);              // 1.0 at circle border
+  let fw = fwidth(d);                  // screen-space derivative
+  let a  = 1.0 - smoothstep(1.0 - fw, 1.0 + fw, d);
+  if (a < 0.001) { discard; }
+  return vec4<f32>(U.tint.rgb, U.tint.a * a);
+}
+"#;
+
 struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -1657,6 +1732,7 @@ struct Gpu {
     // pipelines
     cols_pipeline: wgpu::RenderPipeline,
     rect_pipeline: wgpu::RenderPipeline,
+    circle_pipeline: wgpu::RenderPipeline,
     // resources for columns
     cols_uniform: wgpu::Buffer,
     cols_bind: wgpu::BindGroup,
@@ -1667,6 +1743,11 @@ struct Gpu {
     rect_bind: wgpu::BindGroup,
     rect_vbuf: wgpu::Buffer, // dynamic verts for tiny quads
     rect_vcap: u32,          // number of vertices capacity
+    // resources for circles
+    circle_uniform: wgpu::Buffer,
+    circle_bind: wgpu::BindGroup,
+    circle_vbuf: wgpu::Buffer,   // per-instance CircleInstance
+    circle_capacity: u32,
     size: PhysicalSize<u32>,
 }
 impl Gpu {
@@ -1880,6 +1961,86 @@ impl Gpu {
             mapped_at_creation: false,
         });
 
+        // --- Circle pipeline & resources
+        let circle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("circle.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(CIRCLE_WGSL.into()),
+        });
+        let circle_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("circle layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let circle_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("circle pl"),
+            bind_group_layouts: &[&circle_layout],
+            push_constant_ranges: &[],
+        });
+        let circle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("circle pipeline"),
+            layout: Some(&circle_pl),
+            vertex: wgpu::VertexState {
+                module: &circle_shader,
+                entry_point: Some("vs_circle"),
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<CircleInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            // cx, cy, r
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 0,  shader_location: 0 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4,  shader_location: 1 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 8,  shader_location: 2 },
+                        ],
+                    }
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &circle_shader,
+                entry_point: Some("fs_circle"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let circle_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("circle uniform"),
+            size: std::mem::size_of::<CircleUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let circle_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("circle bind"),
+            layout: &circle_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: circle_uniform.as_entire_binding() }],
+        });
+        let circle_initial_cap = 1024u32; // grows automatically
+        let circle_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("circle vbuf"),
+            size: (circle_initial_cap as u64) * (std::mem::size_of::<CircleInstance>() as u64),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             surface,
             device,
@@ -1887,6 +2048,7 @@ impl Gpu {
             config,
             cols_pipeline,
             rect_pipeline,
+            circle_pipeline,
             cols_uniform,
             cols_bind,
             cols_vbuf,
@@ -1895,6 +2057,10 @@ impl Gpu {
             rect_bind,
             rect_vbuf,
             rect_vcap: 6,
+            circle_uniform,
+            circle_bind,
+            circle_vbuf,
+            circle_capacity: circle_initial_cap,
             size,
         })
     }
@@ -1921,6 +2087,16 @@ impl Gpu {
             mapped_at_creation: false,
         });
     }
+    fn ensure_circle_capacity(&mut self, need: u32) {
+        if need <= self.circle_capacity { return; }
+        self.circle_capacity = need.next_power_of_two();
+        self.circle_vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("circle vbuf (resized)"),
+            size: (self.circle_capacity as u64) * (std::mem::size_of::<CircleInstance>() as u64),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+    }
 
     fn resize(&mut self, new_size: PhysicalSize<u32>) -> Result<()> {
         if new_size.width > 0 && new_size.height > 0 {
@@ -1939,7 +2115,14 @@ impl Gpu {
     /// Render a frame given:
     /// - one ColSpan slice per channel (all length = width)
     /// - overlay rectangles as pixel-space quads (x0,y0)-(x1,y1) with RGBA
-    fn render(&mut self, channel_spans: &[Vec<ColSpan>], rects: &Vec<([f32;2], [f32;2], [f32;4])>) -> Result<()> {
+    fn render(
+        &mut self,
+        channel_spans: &[Vec<ColSpan>],
+        rects: &Vec<([f32;2], [f32;2], [f32;4])>,
+        dots: &Vec<CircleInstance>,
+        dot_color: [f32;4],
+        dot_max_r: f32,
+    ) -> Result<()> {
         let frame = self.surface.get_current_texture().map_err(|e| anyhow!("get_current_texture: {e}"))?;
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("encoder") });
@@ -1991,6 +2174,20 @@ impl Gpu {
             rpass.draw(0..6, 0..(count as u32));
 
             base_item += count;
+        }
+
+        // --- Sample dots (optional)
+        if !dots.is_empty() {
+            self.ensure_circle_capacity(dots.len() as u32);
+            self.queue.write_buffer(&self.circle_vbuf, 0, bytemuck::cast_slice(dots));
+
+            let cu = CircleUniform { viewport: vp, max_r: dot_max_r, _pad: 0.0, tint: dot_color };
+            self.queue.write_buffer(&self.circle_uniform, 0, bytemuck::bytes_of(&cu));
+
+            rpass.set_pipeline(&self.circle_pipeline);
+            rpass.set_bind_group(0, &self.circle_bind, &[]);
+            rpass.set_vertex_buffer(0, self.circle_vbuf.slice(..(dots.len() as u64 * std::mem::size_of::<CircleInstance>() as u64)));
+            rpass.draw(0..6, 0..(dots.len() as u32));
         }
 
         // --- Overlays
@@ -2236,9 +2433,73 @@ impl ApplicationHandler for App {
                         rects.push(([x.ceil(), 0.0],[x.ceil()+1.0, self.widget.height as f32], [white[0],white[1],white[2],a2]));
                     }
                 }
+
+                // Generate dots for visible samples
+                let mut dots: Vec<CircleInstance> = Vec::new();
+                if let Some(sref) = self.widget.sound.as_ref() {
+                    // Only if enabled and zoomed-in enough (<= spp threshold)
+                    if self.widget.show_sample_dots && self.widget.h_zoom_ratio <= self.widget.dots_enable_spp {
+                        let total_len = sref.channels.get(0).map(|c| c.get_length()).unwrap_or(0);
+                        if total_len > 0 {
+                            // Visible absolute sample range [s0, s1)
+                            let s0 = self.widget.h_offset.floor().max(0.0) as usize;
+                            let s1 = ((self.widget.h_offset + (self.widget.width as f64) * self.widget.h_zoom_ratio)
+                                     .ceil() as usize + 1).min(total_len);
+
+                            // pixel-space parameters
+                            let sample_dx_px = (1.0 / self.widget.h_zoom_ratio) as f32;       // px between samples
+                            let mut r_px = (0.25 * sample_dx_px).max(self.widget.dot_base_radius_px);
+                            r_px = r_px.min(self.widget.dot_max_radius_px);
+
+                            let num_channels = sref.num_channels.max(1) as i32;
+                            let height = self.widget.height.max(1) as f64;
+                            let v_zoom_ratio = height / (65536.0 * (num_channels as f64));
+                            let channel_height = (self.widget.height / num_channels) as i32;
+
+                            for chan_idx in 0..sref.num_channels {
+                                let ch = &sref.channels[chan_idx];
+                                // Walk blocks just like the LUT path, but only for [s0..s1)
+                                let mut remaining = s1.saturating_sub(s0);
+                                let mut pos = ch.get_sound_pos_from_sample_idx(s0 as i64);
+                                let mut abs_idx = s0;
+                                // Midline of this channel
+                                let y_mid = (self.widget.top + channel_height * (chan_idx as i32) + channel_height / 2) as f64;
+
+                                while remaining > 0 && pos.block_idx < ch.blocks.len() {
+                                    let block = &ch.blocks[pos.block_idx];
+                                    let avail = block.len.saturating_sub(pos.sample_idx);
+                                    let take = avail.min(remaining);
+
+                                    // Request **only** what we need from PCM cache
+                                    block.samples.prefetch_range(pos.sample_idx, take);
+
+                                    // Emit one circle per visible sample (keep in-bounds on x)
+                                    for j in 0..take {
+                                        let s = abs_idx + j;
+                                        let x = self.widget.left as f64 + ((s as f64 - self.widget.h_offset) / self.widget.h_zoom_ratio);
+                                        if x < -4.0 || x > (self.widget.left + self.widget.width + 4) as f64 {
+                                            continue; // trivial reject outside the viewport (with tiny slop)
+                                        }
+                                        let v = block.samples.get(pos.sample_idx + j) as f64;
+                                        let y = y_mid - v * v_zoom_ratio;
+                                        dots.push(CircleInstance { cx: x as f32, cy: y as f32, r: r_px, _pad: 0.0 });
+                                    }
+
+                                    // Advance
+                                    remaining -= take;
+                                    abs_idx += take;
+                                    if ch.increment_sound_pos(&mut pos, take).is_none() { break; }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Present
                 if let Some(gpu) = self.gpu.as_mut() {
-                    let _ = gpu.render(&channel_spans, &rects);
+                    // nice subtle tint; tweak as you like
+                    let dot_color = rgba_u8(255, 255, 255, 220);
+                    let _ = gpu.render(&channel_spans, &rects, &dots, dot_color, self.widget.dot_max_radius_px);
                 }
 
                 // Input one-shots are already cleared in about_to_wait. Nothing else to do here.
