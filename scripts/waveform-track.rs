@@ -49,7 +49,7 @@ use winit::{
     dpi::PhysicalSize,
     event::*,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::{KeyCode, PhysicalKey, ModifiersState},
     window::Window,
 };
 
@@ -1005,6 +1005,8 @@ struct InputState {
     wheel_pan_x: f64,       // accumulate horizontal wheel/trackpad delta for panning
     keys_down: HashSet<KeyCode>,
     keys_pressed_this_frame: HashSet<KeyCode>,
+    // Track modifier state (Command on macOS etc.)
+    mods: ModifiersState,
 }
 impl InputState {
     fn new() -> Self {
@@ -1024,7 +1026,11 @@ impl InputState {
             wheel_pan_x: 0.0,
             keys_down: HashSet::new(),
             keys_pressed_this_frame: HashSet::new(),
+            mods: ModifiersState::empty(),
         }
+    }
+    fn on_modifiers(&mut self, m: winit::event::Modifiers) {
+        self.mods = m.state();
     }
     fn begin_frame(&mut self) {
         self.mouse_vel_x = 0.0;
@@ -1068,20 +1074,29 @@ impl InputState {
         }
     }
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        // On macOS, Command is the "super" modifier.
+        let cmd_held = self.mods.super_key();
         match delta {
-            // Horizontal wheel deltas => PAN (two-finger swipe left/right)
+            // "Line" deltas are wheel-tick-ish; scale to pixels for consistent feel.
             MouseScrollDelta::LineDelta(x, y) => {
-                // Convert WHEEL "lines" to pixels-ish for smoother pan
-                self.wheel_pan_x += x as f64 * 40.0;
-                // Vertical wheel => ZOOM. Make it intuitive: scroll up => zoom in
-                if y > 0.0 { self.mouse_vel_z_steps += 1; }
-                else if y < 0.0 { self.mouse_vel_z_steps -= 1; }
+                if cmd_held {
+                    // Cmd + vertical = zoom. Ignore horizontal while zooming.
+                    if y > 0.0 { self.mouse_vel_z_steps += 1; }
+                    else if y < 0.0 { self.mouse_vel_z_steps -= 1; }
+                } else {
+                    // Any scroll (horizontal OR vertical) pans the timeline horizontally.
+                    // Map vertical motion into horizontal pan too.
+                    self.wheel_pan_x += (x as f64 + y as f64) * 40.0;
+                }
             }
             MouseScrollDelta::PixelDelta(p) => {
-                self.wheel_pan_x += p.x as f64;
-                // Vertical pixels => accumulate zoom steps coarsely
-                if p.y > 0.0 { self.mouse_vel_z_steps += 1; }
-                else if p.y < 0.0 { self.mouse_vel_z_steps -= 1; }
+                if cmd_held {
+                    if p.y > 0.0 { self.mouse_vel_z_steps += 1; }
+                    else if p.y < 0.0 { self.mouse_vel_z_steps -= 1; }
+                } else {
+                    // Pixel-precise trackpad pan: combine x and y into horizontal pan.
+                    self.wheel_pan_x += p.x + p.y;
+                }
             }
         }
     }
@@ -1138,6 +1153,9 @@ struct SoundWidget {
     can_sleep_hint: bool,
 }
 impl SoundWidget {
+    // Allow much deeper zoom-in (smaller samples-per-pixel).
+    // 1/4096 ≈ 0.000244 => up to ~4096 px per sample at maximum zoom.
+    const MIN_SPP: f64 = 1.0 / 4096.0;
     fn new() -> Self {
         Self {
             width: 20,
@@ -1434,14 +1452,9 @@ impl SoundWidget {
             self.can_sleep_hint = false;
         }
 
-        // Constraints
-        let max_zoom = total_len as f64 / (self.width as f64);
-        if self.target_hzoom_ratio > max_zoom {
-            self.target_hzoom_ratio = max_zoom;
-        }
-        if self.target_hzoom_ratio < 1.0 {
-            self.target_hzoom_ratio = 1.0;
-        }
+        // Clamp zoom target to [MIN_SPP, max_spp]
+        let max_spp = (total_len as f64) / (self.width as f64);
+        self.target_hzoom_ratio = self.target_hzoom_ratio.clamp(Self::MIN_SPP, max_spp);
 
         // Physics smoothing
         let zoom_blend = (dt as f64) * 18.0;
@@ -1454,8 +1467,8 @@ impl SoundWidget {
             self.h_offset = factor2 * self.h_offset + factor1 * self.target_hoffset;
         }
 
-        // Zoom anchoring correction
-        {
+        // Zoom anchoring correction (disable near MIN_SPP to prevent drift)
+        if self.h_zoom_ratio > Self::MIN_SPP * 1.05 && h_zoom_before > Self::MIN_SPP * 1.05 {
             let num_visible = (self.width as f64) * h_zoom_before;
             let mut keep_thing = (self.selection_start as f64 - self.h_offset) / num_visible;
             if keep_thing < 0.0 || keep_thing > 1.0 {
@@ -1484,8 +1497,9 @@ impl SoundWidget {
         }
         self.h_offset = self.h_offset.clamp(0.0, max_hoffset);
         self.target_hoffset = self.target_hoffset.clamp(0.0, max_hoffset);
-        if self.h_zoom_ratio < 1.0 {
-            self.h_zoom_ratio = 1.0;
+        // Final zoom clamp consistent with target
+        if self.h_zoom_ratio < Self::MIN_SPP {
+            self.h_zoom_ratio = Self::MIN_SPP;
         }
 
         if !Self::nearly_equal(self.h_zoom_ratio, self.target_hzoom_ratio)
@@ -2192,6 +2206,10 @@ impl ApplicationHandler for App {
                 if let Some(win) = self.window.as_ref() {
                     win.request_redraw();
                 }
+            }
+            // Keep modifier state in sync (critical for detecting Cmd on macOS).
+            WindowEvent::ModifiersChanged(mods) => {
+                self.input.on_modifiers(mods);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
