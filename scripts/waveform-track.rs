@@ -11,6 +11,8 @@
 //! hound = "3.5"
 //! reqwest = { version = "0.12", features = ["blocking"] }
 //! minimp3 = "0.5"
+//! memmap2 = "0.9"
+//! lru = "0.12"
 //! ```
 
 /*
@@ -31,6 +33,10 @@ use std::{
     env,
     f32::consts::PI,
     time::{Duration, Instant},
+    fs::{OpenOptions},
+    io::{Write},
+    path::{Path},
+    sync::Arc,
 };
 
 use anyhow::{anyhow, Result};
@@ -38,6 +44,7 @@ use bytemuck::{Pod, Zeroable};
 use hound::{SampleFormat, WavReader};
 use log::*;
 // use wgpu::util::DeviceExt; // not used
+use memmap2::MmapOptions;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -161,53 +168,133 @@ impl Bitmap {
 
 const SAMPLE_MAX_V: i16 = i16::MAX;
 
+/// LOD config: base stride and geometric growth.
+const LOD_BASE: usize = 64;          // finest LUT chunk size
+const LOD_FACTOR: usize = 4;          // 64 -> 256 -> 1024 -> 4096 ...
+const LOD_MAX_LEVELS: usize = 8;      // enough to cover very long clips
+
 #[derive(Clone, Copy, Debug)]
 struct SoundPos {
     block_idx: usize,
     sample_idx: usize,
 }
 
+/// A small helper that can be either owned RAM or a slice into an mmapped file.
+#[derive(Clone)]
+enum SliceI16 {
+    Owned(Vec<i16>),
+    Mapped { map: Arc<memmap2::Mmap>, byte_offset: usize, len: usize },
+}
+impl SliceI16 {
+    fn len(&self) -> usize {
+        match self {
+            SliceI16::Owned(v) => v.len(),
+            SliceI16::Mapped { len, .. } => *len,
+        }
+    }
+    fn as_slice(&self) -> &[i16] {
+        match self {
+            SliceI16::Owned(v) => v.as_slice(),
+            SliceI16::Mapped { map, byte_offset, len } => unsafe {
+                std::slice::from_raw_parts((map.as_ptr().add(*byte_offset)) as *const i16, *len)
+            },
+        }
+    }
+    fn as_mut_slice(&mut self) -> Option<&mut [i16]> {
+        match self {
+            SliceI16::Owned(v) => Some(v.as_mut_slice()),
+            SliceI16::Mapped { .. } => None,
+        }
+    }
+    fn set(&mut self, idx: usize, v: i16) {
+        if let Some(s) = self.as_mut_slice() {
+            s[idx] = v;
+        } else {
+            panic!("Attempt to mutate read-only (mapped) samples/LUTs");
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LutLevelSlice {
+    stride: usize,           // number of input samples per item
+    mins: SliceI16,          // length = ceil(block.len / stride)
+    maxs: SliceI16,          // length = ceil(block.len / stride)
+}
+
 #[allow(dead_code)]
 #[derive(Clone)]
 struct SampleBlock {
-    samples: Vec<i16>,
+    samples: SliceI16,       // PCM
     len: usize,
-    min_lut: Vec<i16>,
-    max_lut: Vec<i16>,
+    luts: Vec<LutLevelSlice> // levels[0] is base LOD_BASE, then *4 each level
 }
 impl SampleBlock {
     const MAX_SAMPLES: usize = 131_072;
-    const SAMPLES_PER_LUT_ITEM: usize = 256; // power of two
-    const LUT_SIZE: usize = Self::MAX_SAMPLES / Self::SAMPLES_PER_LUT_ITEM;
 
     fn new() -> Self {
         Self {
-            samples: vec![0; Self::MAX_SAMPLES],
+            samples: SliceI16::Owned(vec![0; Self::MAX_SAMPLES]),
             len: 0,
-            min_lut: vec![0; Self::LUT_SIZE],
-            max_lut: vec![0; Self::LUT_SIZE],
+            luts: Vec::new(),
         }
     }
+    #[inline] fn sample_set(&mut self, i: usize, v: i16) { self.samples.set(i, v); }
+
+    /// Build a full pyramid in RAM (owned vectors).
     fn recalc_luts(&mut self) {
-        let mut cur = 0usize;
-        for i in 0..Self::LUT_SIZE {
+        self.luts.clear();
+        if self.len == 0 { return; }
+
+        // --- Level 0 (base) directly from PCM in LOD_BASE chunks
+        let base_stride = LOD_BASE;
+        let items0 = (self.len + base_stride - 1) / base_stride;
+        let mut mins0 = vec![i16::MAX; items0];
+        let mut maxs0 = vec![i16::MIN; items0];
+        let s = self.samples.as_slice();
+        for (i, chunk) in s[..self.len].chunks(base_stride).enumerate() {
             let mut mn = i16::MAX;
             let mut mx = i16::MIN;
-            for _ in 0..Self::SAMPLES_PER_LUT_ITEM {
-                if cur >= self.len {
-                    break;
-                }
-                let s = self.samples[cur];
-                if s < mn {
-                    mn = s;
-                }
-                if s > mx {
-                    mx = s;
-                }
-                cur += 1;
+            for &v in chunk {
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
             }
-            self.min_lut[i] = mn;
-            self.max_lut[i] = mx;
+            mins0[i] = mn; maxs0[i] = mx;
+        }
+        self.luts.push(LutLevelSlice {
+            stride: base_stride,
+            mins: SliceI16::Owned(mins0),
+            maxs: SliceI16::Owned(maxs0),
+        });
+
+        // --- Coarser levels by merging previous 4:1
+        while self.luts.len() < LOD_MAX_LEVELS {
+            let prev = self.luts.last().unwrap();
+            let next_stride = prev.stride.saturating_mul(LOD_FACTOR);
+            if next_stride > Self::MAX_SAMPLES { break; }
+            let prev_items = prev.mins.len();
+            if prev_items == 0 { break; }
+            let items = (prev_items + LOD_FACTOR - 1) / LOD_FACTOR;
+            let mut mins = vec![i16::MAX; items];
+            let mut maxs = vec![i16::MIN; items];
+            let pmins = prev.mins.as_slice();
+            let pmaxs = prev.maxs.as_slice();
+            for i in 0..items {
+                let base = i * LOD_FACTOR;
+                let end = (base + LOD_FACTOR).min(prev_items);
+                let mut mn = i16::MAX;
+                let mut mx = i16::MIN;
+                for j in base..end {
+                    let a = pmins[j]; if a < mn { mn = a; }
+                    let b = pmaxs[j]; if b > mx { mx = b; }
+                }
+                mins[i] = mn; maxs[i] = mx;
+            }
+            self.luts.push(LutLevelSlice {
+                stride: next_stride,
+                mins: SliceI16::Owned(mins),
+                maxs: SliceI16::Owned(maxs),
+            });
         }
     }
 }
@@ -261,186 +348,117 @@ impl SoundChannel {
         self.blocks.iter().map(|b| b.len).sum()
     }
 
-    /// Delete inclusive range [startIdx, endIdx].
-    fn delete(&mut self, start_idx: i64, end_idx: i64) {
-        if end_idx < start_idx {
-            return;
+
+
+    /// Choose an LOD level for the given window (samples in this pixel).
+    #[inline]
+    fn pick_level_for(&self, samples_this_px: usize, block: &SampleBlock) -> usize {
+        // largest stride <= samples_this_px
+        let mut best = 0usize;
+        for (i, lvl) in block.luts.iter().enumerate() {
+            if lvl.stride <= samples_this_px { best = i; } else { break; }
         }
-        let mut remaining = (end_idx - start_idx + 1).max(0) as usize;
-        let mut pos = self.get_sound_pos_from_sample_idx(start_idx);
-        while pos.block_idx < self.blocks.len() && remaining > 0 {
-            let block = &mut self.blocks[pos.block_idx];
-            let left_in_block = block.len.saturating_sub(pos.sample_idx);
-            if remaining >= left_in_block {
-                // Trim to start
-                block.len = pos.sample_idx;
-                pos.sample_idx = 0;
-                remaining -= left_in_block;
-                block.recalc_luts();
-                pos.block_idx += 1;
-            } else {
-                // Delete middle chunk
-                let to_copy = block.len - (pos.sample_idx + remaining);
-                let src_from = pos.sample_idx + remaining;
-                // move trailing samples down
-                for i in 0..to_copy {
-                    block.samples[pos.sample_idx + i] = block.samples[src_from + i];
-                }
-                block.len -= remaining;
-                block.recalc_luts();
-                break;
-            }
-        }
-        // Remove empty blocks
-        self.blocks.retain(|b| b.len > 0);
+        best
     }
 
-    /// Insert takes ownership of src channel contents
-    fn insert(&mut self, dst_idx: i64, mut src: SoundChannel) {
-        let dst_pos = self.get_sound_pos_from_sample_idx(dst_idx);
-        let after_idx = dst_pos.block_idx + 1;
-
-        // Make space for src blocks + 1 split block
-        let to_move = self.blocks.len().saturating_sub(after_idx);
-        let extra = src.blocks.len() + 1;
-        self.blocks.resize(self.blocks.len() + extra, SampleBlock::new());
-        // shift tail
-        for i in (0..to_move).rev() {
-            let from = after_idx + i;
-            let to = from + extra;
-            self.blocks[to] = std::mem::replace(&mut self.blocks[from], SampleBlock::new());
-        }
-
-        // Insert src blocks
-        for (i, mut b) in src.blocks.drain(..).enumerate() {
-            b.recalc_luts();
-            self.blocks[after_idx + i] = b;
-        }
-
-        // Split the block we inserted into
-        let split_idx = dst_pos.block_idx;
-        let (left_len, right_len) = {
-            let blk = &self.blocks[split_idx];
-            (dst_pos.sample_idx, blk.len - dst_pos.sample_idx)
-        };
-
-        // Right side becomes the block just before tail start (after inserts)
-        let right_target = after_idx + src.blocks.len();
-        let mut new_block = SampleBlock::new();
-        new_block.len = right_len;
-        {
-            let blk = &self.blocks[split_idx];
-            for i in 0..right_len {
-                new_block.samples[i] = blk.samples[dst_pos.sample_idx + i];
-            }
-        }
-        new_block.recalc_luts();
-        self.blocks[right_target] = new_block;
-
-        // Truncate left block
-        {
-            let blk = &mut self.blocks[split_idx];
-            blk.len = left_len;
-            blk.recalc_luts();
-        }
-    }
-
-    /// Exact port of CalcMinMaxForRange using LUT speedups.
-    fn calc_min_max_for_range(&self, pos: &mut SoundPos, mut num_samples: usize, out_min: &mut i16, out_max: &mut i16) {
+    /// Multi-level LUT gather with recursive refinement at edges for perfect smoothness.
+    fn calc_min_max_for_range_lod(
+        &self,
+        pos: &mut SoundPos,
+        num_samples: usize,
+        out_min: &mut i16,
+        out_max: &mut i16,
+    ) {
         if pos.block_idx >= self.blocks.len() {
-            *out_min = 0;
-            *out_max = 0;
-            return;
+            *out_min = 0; *out_max = 0; return;
         }
-        let mut block = &self.blocks[pos.block_idx];
+        let block = &self.blocks[pos.block_idx];
+        if block.len == 0 { *out_min = 0; *out_max = 0; return; }
 
         let mut mn = i16::MAX;
         let mut mx = i16::MIN;
 
-        // Slow part at start: align to LUT boundary
-        {
-            let lut_mask = SampleBlock::SAMPLES_PER_LUT_ITEM - 1;
-            let to_boundary = (SampleBlock::SAMPLES_PER_LUT_ITEM - (pos.sample_idx & lut_mask)) & lut_mask;
-            let mut slow = to_boundary.min(num_samples);
-            slow = slow.min(block.len.saturating_sub(pos.sample_idx));
-            let end = pos.sample_idx + slow;
-            for i in pos.sample_idx..end {
-                let s = block.samples[i];
-                if s < mn {
-                    mn = s
-                }
-                if s > mx {
-                    mx = s
-                }
+        // Helper to merge in results
+        #[inline] fn acc(mn: &mut i16, mx: &mut i16, a: i16, b: i16) {
+            if a < *mn { *mn = a; }
+            if b > *mx { *mx = b; }
+        }
+
+        // Small tail handler (raw scan, <= LOD_BASE only)
+        #[inline]
+        fn scan_raw(block: &SampleBlock, start: usize, count: usize) -> (i16, i16) {
+            let mut mn = i16::MAX; let mut mx = i16::MIN;
+            let end = (start + count).min(block.len);
+            let s = block.samples.as_slice();
+            for i in start..end {
+                let v = s[i];
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
             }
-            num_samples -= slow;
-            if let Some(b) = self.increment_sound_pos(pos, slow) {
-                block = b;
+            (mn, mx)
+        }
+
+        // Recursive gather using level 'lvl_idx'
+        fn gather(
+            ch: &SoundChannel,
+            mut pos: SoundPos,
+            mut remaining: usize,
+            lvl_idx: usize,
+            mn_out: &mut i16,
+            mx_out: &mut i16,
+        ) {
+            let mut block = &ch.blocks[pos.block_idx];
+            let lvl = lvl_idx.min(block.luts.len().saturating_sub(1));
+            let stride = block.luts[lvl].stride;
+            let finer = lvl.saturating_sub(1);
+
+            // 1) Align to stride boundary using finer level (or raw for base)
+            let boundary = ((pos.sample_idx + stride) / stride) * stride;
+            let head = boundary.saturating_sub(pos.sample_idx).min(remaining);
+            if head > 0 {
+                if lvl == 0 {
+                    let (a,b) = scan_raw(block, pos.sample_idx, head);
+                    acc(mn_out, mx_out, a, b);
+                } else {
+                    gather(ch, pos, head, finer, mn_out, mx_out);
+                }
+                if let Some(b) = ch.increment_sound_pos(&mut pos, head) { block = b; } else { return; }
+                remaining -= head;
+            }
+            if remaining == 0 { return; }
+
+            // 2) Full items at this level
+            let cur_item = pos.sample_idx / stride;
+            let items_in_block = ((block.len + stride - 1) / stride).saturating_sub(cur_item);
+            let take_items = (remaining / stride).min(items_in_block);
+            if take_items > 0 {
+                let mins = block.luts[lvl].mins.as_slice();
+                let maxs = block.luts[lvl].maxs.as_slice();
+                for i in 0..take_items {
+                    let idx = cur_item + i;
+                    acc(mn_out, mx_out, mins[idx], maxs[idx]);
+                }
+                let adv = take_items * stride;
+                if let Some(b) = ch.increment_sound_pos(&mut pos, adv) { block = b; } else { return; }
+                remaining -= adv;
+            }
+            if remaining == 0 { return; }
+
+            // 3) Cross-block spill or tail < stride: refine via finer level/raw
+            if lvl == 0 {
+                let (a,b) = scan_raw(block, pos.sample_idx, remaining);
+                acc(mn_out, mx_out, a, b);
             } else {
-                *out_min = mn;
-                *out_max = mx;
-                return;
+                gather(ch, pos, remaining, finer, mn_out, mx_out);
             }
         }
 
-        // Fast part: consume full LUT items
-        while num_samples > SampleBlock::SAMPLES_PER_LUT_ITEM {
-            let need_items = num_samples / SampleBlock::SAMPLES_PER_LUT_ITEM;
-            let cur_item = pos.sample_idx / SampleBlock::SAMPLES_PER_LUT_ITEM;
-            let items_in_block = ((block.len - 1) / SampleBlock::SAMPLES_PER_LUT_ITEM) + 1;
-            let left_in_block = items_in_block - cur_item;
-            let use_items = need_items.min(left_in_block);
-
-            for item in cur_item..(cur_item + use_items) {
-                let mn_item = block.min_lut[item];
-                let mx_item = block.max_lut[item];
-                if mn_item < mn {
-                    mn = mn_item
-                }
-                if mx_item > mx {
-                    mx = mx_item
-                }
-            }
-
-            let before_left = block.len - pos.sample_idx;
-            let mut processed = use_items * SampleBlock::SAMPLES_PER_LUT_ITEM;
-            if num_samples > before_left {
-                processed = before_left;
-            }
-
-            num_samples -= processed;
-            if let Some(b) = self.increment_sound_pos(pos, processed) {
-                block = b;
-            } else {
-                *out_min = mn;
-                *out_max = mx;
-                return;
-            }
-        }
-
-        // Slow tail
-        while num_samples > 0 {
-            let end = (pos.sample_idx + num_samples).min(block.len);
-            let n_this = end - pos.sample_idx;
-            for i in pos.sample_idx..end {
-                let s = block.samples[i];
-                if s < mn {
-                    mn = s
-                }
-                if s > mx {
-                    mx = s
-                }
-            }
-            if let Some(b) = self.increment_sound_pos(pos, n_this) {
-                block = b;
-            } else {
-                break;
-            }
-            num_samples -= n_this;
-        }
-
-        *out_min = mn;
-        *out_max = mx;
+        // Pick best level for the window width at the *start*; refinement handles edges & drift.
+        let lvl = self.pick_level_for(num_samples, block);
+        gather(self, *pos, num_samples, lvl, &mut mn, &mut mx);
+        // Finally advance 'pos' by the full window (for caller who iterates pixels)
+        if let Some(b) = self.increment_sound_pos(pos, num_samples) { let _ = b; } // pos is updated
+        *out_min = mn; *out_max = mx;
     }
 
     /// Port of CalcDisplayData
@@ -467,7 +485,7 @@ impl SoundChannel {
 
                 let mut mn = 0i16;
                 let mut mx = 0i16;
-                self.calc_min_max_for_range(&mut pos, samples_this_px.max(1), &mut mn, &mut mx);
+                self.calc_min_max_for_range_lod(&mut pos, samples_this_px.max(1), &mut mn, &mut mx);
 
                 // Join vlines with previous to avoid gaps
                 if x > 0 {
@@ -520,95 +538,6 @@ impl Sound {
         }
         self.cached_len
     }
-    fn delete(&mut self, start_idx: i64, end_idx: i64) {
-        for ch in &mut self.channels {
-            ch.delete(start_idx, end_idx);
-        }
-        self.cached_len = -1;
-    }
-    fn insert(&mut self, start_idx: i64, sound: Sound) -> Result<()> {
-        if sound.num_channels != self.num_channels {
-            return Err(anyhow!("Wrong number of channels"));
-        }
-        for i in 0..self.num_channels {
-            let src = sound.channels[i].clone();
-            self.channels[i].insert(start_idx, src);
-        }
-        self.cached_len = -1;
-        Ok(())
-    }
-    fn fade_in(&mut self, start_idx: i64, end_idx: i64) {
-        self.set_volume_helper(start_idx, end_idx, 0.0, 1.0);
-    }
-    fn fade_out(&mut self, start_idx: i64, end_idx: i64) {
-        self.set_volume_helper(start_idx, end_idx, 1.0, 0.0);
-    }
-    fn normalize(&mut self, start_idx: i64, end_idx: i64) {
-        if end_idx <= start_idx {
-            return;
-        }
-        let len = (end_idx - start_idx + 1) as usize;
-        let mut max_abs = 0i64;
-        for ch in &self.channels {
-            let mut pos = ch.get_sound_pos_from_sample_idx(start_idx);
-            let mut block = &ch.blocks[pos.block_idx];
-            let mut remaining = len;
-            while remaining > 0 {
-                let s = block.samples[pos.sample_idx] as i64;
-                max_abs = max_abs.max(s.abs());
-                if let Some(b) = ch.increment_sound_pos(&mut pos, 1) {
-                    block = b;
-                } else {
-                    break;
-                }
-                remaining -= 1;
-            }
-        }
-        if max_abs == 0 {
-            return;
-        }
-        let gain = SAMPLE_MAX_V as f64 / max_abs as f64;
-        self.set_volume_helper(start_idx, end_idx, gain, gain);
-    }
-    fn set_volume_helper(&mut self, start_idx: i64, end_idx: i64, start_vol: f64, end_vol: f64) {
-        if end_idx <= start_idx {
-            return;
-        }
-        let len = (end_idx - start_idx + 1) as usize;
-        let vol_inc = (end_vol - start_vol) / (len as f64);
-
-        for ch in &mut self.channels {
-            let mut pos = ch.get_sound_pos_from_sample_idx(start_idx);
-            for i in 0..len {
-                let vol = start_vol + (i as f64) * vol_inc;
-                if pos.block_idx >= ch.blocks.len() {
-                    break;
-                }
-                let s = ch.blocks[pos.block_idx].samples[pos.sample_idx] as f64 * vol;
-                let s = s.clamp(i16::MIN as f64, SAMPLE_MAX_V as f64);
-                ch.blocks[pos.block_idx].samples[pos.sample_idx] = s as i16;
-
-                let moved = {
-                    // manually advance pos by 1, with mutation
-                    if pos.sample_idx + 1 < ch.blocks[pos.block_idx].len {
-                        pos.sample_idx += 1;
-                        false
-                    } else {
-                        true
-                    }
-                };
-                if moved {
-                    // Recalc previous block if we crossed a boundary
-                    ch.blocks[pos.block_idx].recalc_luts();
-                    pos.block_idx += 1;
-                    pos.sample_idx = 0;
-                }
-            }
-            if pos.block_idx < ch.blocks.len() {
-                ch.blocks[pos.block_idx].recalc_luts();
-            }
-        }
-    }
 
     /// Load 16-bit PCM mono/stereo WAV. Blocks are filled per channel, with LUTs.
     fn load_wav(path: &str) -> Result<Self> {
@@ -639,7 +568,7 @@ impl Sound {
                 let mut count = 0usize;
                 while count < SampleBlock::MAX_SAMPLES && cursor + count < frames {
                     let s = interleaved[(cursor + count) * channels + ch];
-                    block.samples[count] = s;
+                    block.sample_set(count, s);
                     count += 1;
                 }
                 block.len = count;
@@ -648,6 +577,8 @@ impl Sound {
                 cursor += count;
             }
         }
+        // Try persist+map cache (PCM + LUT pyramid). Fall back to RAM if fails.
+        sound.persist_and_mmap_cache_for_file(Path::new(path)).unwrap_or(());
         Ok(sound)
     }
     
@@ -698,7 +629,7 @@ impl Sound {
                     } else {
                         0
                     };
-                    block.samples[count] = s;
+                    block.sample_set(count, s);
                     count += 1;
                 }
                 block.len = count;
@@ -708,7 +639,151 @@ impl Sound {
             }
         }
 
+        // Cache to a temp file named after 'mp3_audio'
+        let mut cache_path = std::env::temp_dir();
+        cache_path.push("mp3_audio.swcache");
+        sound.persist_and_mmap_cache_for_file(&cache_path).unwrap_or(());
         Ok(sound)
+    }
+
+    /// Write a compact cache (PCM + all LUT levels) and remap blocks to be disk-backed.
+    fn persist_and_mmap_cache_for_file(&mut self, orig_path: &Path) -> Result<()> {
+        // Sidecar path: "<name>.swcache"
+        let cache_path = if orig_path.extension().is_some() {
+            let mut p = orig_path.to_path_buf();
+            p.set_extension("swcache");
+            p
+        } else {
+            let mut p = orig_path.to_path_buf();
+            p.push(".swcache");
+            p
+        };
+        // If it exists and parses, just map it.
+        if let Ok(()) = self.try_map_existing_cache(&cache_path) {
+            return Ok(());
+        }
+        // Build fresh
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).read(true).open(&cache_path)?;
+        // Header: "SWC1" + little-endian u32 fields
+        f.write_all(b"SWC1")?;
+        let hdr = [
+            1u32,                        // version
+            self.num_channels as u32,
+            self.sample_rate,
+            LOD_BASE as u32,
+            LOD_FACTOR as u32,
+        ];
+        for v in hdr { f.write_all(&v.to_le_bytes())?; }
+
+        // Layout: For each channel, for each block:
+        //   u32 len
+        //   i16 PCM[len] (no padding)
+        //   u32 num_levels
+        //   For each level: u32 stride, u32 items, i16 mins[items], i16 maxs[items]
+        for ch in 0..self.num_channels {
+            let blocks = &mut self.channels[ch].blocks;
+            let bcount = blocks.len() as u32;
+            f.write_all(&bcount.to_le_bytes())?;
+            for b in blocks.iter() {
+                let len = b.len as u32;
+                f.write_all(&len.to_le_bytes())?;
+                // PCM
+                let pcm = b.samples.as_slice();
+                f.write_all(bytemuck::cast_slice(&pcm[..b.len]))?;
+                // Levels
+                let nlv = b.luts.len() as u32;
+                f.write_all(&nlv.to_le_bytes())?;
+                for lvl in &b.luts {
+                    let stride = lvl.stride as u32;
+                    let items = lvl.mins.len() as u32;
+                    f.write_all(&stride.to_le_bytes())?;
+                    f.write_all(&items.to_le_bytes())?;
+                    f.write_all(bytemuck::cast_slice(lvl.mins.as_slice()))?;
+                    f.write_all(bytemuck::cast_slice(lvl.maxs.as_slice()))?;
+                }
+            }
+        }
+        f.flush()?;
+        drop(f);
+        // Map the file and swap block backings to mapped slices
+        self.try_map_existing_cache(&cache_path)
+    }
+
+    fn try_map_existing_cache(&mut self, cache_path: &Path) -> Result<()> {
+        let file = OpenOptions::new().read(true).open(cache_path)?;
+        let map = unsafe { MmapOptions::new().map(&file)? };
+        let map = Arc::new(map);
+        // Parse
+        let mut off = 0usize;
+        let data = map.as_ref();
+        // magic
+        if off + 4 > data.len() { return Err(anyhow!("cache too small")); }
+        if &data[off..off+4] != b"SWC1" { return Err(anyhow!("bad cache magic")); }
+        off += 4;
+        if off + 4 > data.len() { return Err(anyhow!("cache truncated")); }
+        let v = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]);
+        off += 4;
+        if v != 1 { return Err(anyhow!("bad cache version")); }
+        if off + 16 > data.len() { return Err(anyhow!("cache truncated")); }
+        let nch = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+        off += 4;
+        let sr = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]);
+        off += 4;
+        let _base = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+        off += 4;
+        let _fac = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+        off += 4;
+        if nch != self.num_channels || sr != self.sample_rate {
+            return Err(anyhow!("cache does not match audio (channels/sample_rate)"));
+        }
+        // For each channel, rebuild blocks as mapped slices
+        for ch in 0..nch {
+            if off + 4 > data.len() { return Err(anyhow!("cache truncated")); }
+            let bcount = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+            off += 4;
+            let mut mapped_blocks = Vec::with_capacity(bcount);
+            for _ in 0..bcount {
+                if off + 4 > data.len() { return Err(anyhow!("cache truncated")); }
+                let len = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+                off += 4;
+                let pcm_off = off;
+                let pcm_bytes = len * std::mem::size_of::<i16>();
+                if off + pcm_bytes > data.len() { return Err(anyhow!("cache truncated")); }
+                off += pcm_bytes;
+
+                if off + 4 > data.len() { return Err(anyhow!("cache truncated")); }
+                let nlv = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+                off += 4;
+                let mut luts = Vec::with_capacity(nlv);
+                for _ in 0..nlv {
+                    if off + 8 > data.len() { return Err(anyhow!("cache truncated")); }
+                    let stride = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+                    off += 4;
+                    let items = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+                    off += 4;
+                    let mins_off = off;
+                    let mins_bytes = items * std::mem::size_of::<i16>();
+                    if off + mins_bytes > data.len() { return Err(anyhow!("cache truncated")); }
+                    off += mins_bytes;
+                    let maxs_off = off;
+                    let maxs_bytes = items * std::mem::size_of::<i16>();
+                    if off + maxs_bytes > data.len() { return Err(anyhow!("cache truncated")); }
+                    off += maxs_bytes;
+                    luts.push(LutLevelSlice {
+                        stride,
+                        mins: SliceI16::Mapped { map: map.clone(), byte_offset: mins_off, len: items },
+                        maxs: SliceI16::Mapped { map: map.clone(), byte_offset: maxs_off, len: items },
+                    });
+                }
+                mapped_blocks.push(SampleBlock {
+                    samples: SliceI16::Mapped { map: map.clone(), byte_offset: pcm_off, len },
+                    len,
+                    luts,
+                });
+            }
+            self.channels[ch].blocks = mapped_blocks;
+        }
+        Ok(())
     }
 }
 
@@ -956,7 +1031,7 @@ impl SoundWidget {
                     let t = (written + i) as f32 / sr as f32;
                     let freq = if ch == 0 { 440.0 } else { 660.0 };
                     let val = (t * 2.0 * PI * freq).sin() * 0.6;
-                    b.samples[i] = (val * SAMPLE_MAX_V as f32) as i16;
+                    b.sample_set(i, (val * SAMPLE_MAX_V as f32) as i16);
                     i += 1;
                 }
                 b.len = i;
@@ -1807,10 +1882,7 @@ impl ApplicationHandler for App {
                     gpu.render().ok();
                 }
 
-                // IMPORTANT: consume one-shot inputs first, then clear them
-                self.input.end_frame();   // updates last mouse pos
-                // prepare *next* frame: clear wheel/click one-shots *after* using them
-                self.input.begin_frame();
+                // Input one-shots are already cleared in about_to_wait. Nothing else to do here.
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.on_cursor(position.x, position.y);
@@ -1848,6 +1920,9 @@ impl ApplicationHandler for App {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+        // Clear per-frame one-shots right before sleeping to keep wheel/drag sticky during bursts.
+        self.input.end_frame();
+        self.input.begin_frame();
     }
 }
 
