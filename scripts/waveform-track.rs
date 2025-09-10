@@ -33,7 +33,7 @@ use std::{
     f32::consts::PI,
     time::{Duration, Instant},
     fs::{File, OpenOptions},
-    io::{Write, Read, BufWriter, BufReader},
+    io::{Write, BufWriter, BufReader, Seek, SeekFrom, copy},
     path::{Path},
     sync::Arc,
 };
@@ -828,13 +828,13 @@ impl CacheBuilder {
         }
 
         for ch in 0..self.nch {
-            // write bcount then raw channel section bytes
+            // write block count, then stream-copy the channel section
             let mut f = self.reopen_tmp_ro(ch)?;
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)?; // (this is per-channel section; typically much smaller than whole PCM because it includes block framing; if worried, stream copy below)
             let bcount = self.chans[ch].blocks;
             out.write_all(&bcount.to_le_bytes())?;
-            out.write_all(&bytes)?;
+            // stream without buffering the whole thing in RAM
+            f.seek(SeekFrom::Start(0))?;
+            copy(&mut f, &mut out)?;
         }
 
         // clean up temp files
@@ -1033,6 +1033,8 @@ impl Sound {
                     luts.push(LutLevelSlice { stride, mins: mins_paged, maxs: maxs_paged });
                 }
                 // Page PCM as well (not just LUTs) to bound residency deterministically
+                let block_pages = (len + PCM_PAGE_SAMPLES - 1) / PCM_PAGE_SAMPLES;
+                let pcm_capacity = PCM_CACHE_PAGES.min(block_pages.max(1));
                 let pcm_paged = SliceI16::Paged {
                     inner: Arc::new(PagedI16::new(
                         Box::new(MmapPageProvider {
@@ -1042,7 +1044,7 @@ impl Sound {
                         }),
                         len,
                         PCM_PAGE_SAMPLES,
-                        PCM_CACHE_PAGES,
+                        pcm_capacity,
                     )),
                 };
                 mapped_blocks.push(SampleBlock {
@@ -1940,8 +1942,8 @@ impl Gpu {
             let (tex, view, samp, bg) = Self::create_texture_bindables(
                 &self.device,
                 &self.bind_layout,
-                new_size.width,
-                new_size.height,
+                clamped_width,
+                clamped_height,
             )?;
             self.texture = tex;
             self.texture_view = view;
