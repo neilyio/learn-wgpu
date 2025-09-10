@@ -12,7 +12,6 @@
 //! reqwest = { version = "0.12", features = ["blocking"] }
 //! minimp3 = "0.5"
 //! memmap2 = "0.9"
-//! lru = "0.12"
 //! ```
 
 /*
@@ -29,7 +28,7 @@
 */
 
 use std::{
-    collections::{HashSet},
+    collections::{HashSet, HashMap, VecDeque},
     env,
     f32::consts::PI,
     time::{Duration, Instant},
@@ -179,18 +178,132 @@ struct SoundPos {
     sample_idx: usize,
 }
 
-/// A small helper that can be either owned RAM or a slice into an mmapped file.
+/// --------------------------- Portable paged storage ------------------------
+///
+/// We avoid relying on OS paging by introducing an explicit paged cache. On
+/// native we read from an mmapped source into page-sized Vec<i16> slots. In
+/// the browser, swap in a different PageProvider (e.g. fetch/IndexedDB).
+
+trait PageProvider: Send + Sync {
+    /// Fill and return a page worth of samples starting at `page_index * page_samples`.
+    /// Implementations may return a shorter tail page near EOF.
+    fn read_page(&self, page_index: usize, page_samples: usize) -> Vec<i16>;
+}
+
+struct MmapPageProvider {
+    map: Arc<memmap2::Mmap>,
+    byte_offset: usize,
+    len: usize, // samples
+}
+impl PageProvider for MmapPageProvider {
+    fn read_page(&self, page_index: usize, page_samples: usize) -> Vec<i16> {
+        let start = page_index * page_samples;
+        if start >= self.len { return Vec::new(); }
+        let end = (start + page_samples).min(self.len);
+        let _bytes = (end - start) * std::mem::size_of::<i16>();
+        unsafe {
+            let ptr = self.map.as_ptr().add(self.byte_offset + start * 2) as *const i16;
+            std::slice::from_raw_parts(ptr, end - start).to_vec()
+        }
+    }
+}
+
+struct PagedCacheState {
+    pages: HashMap<usize, Vec<i16>>,
+    lru: VecDeque<usize>,
+}
+
+struct PagedI16 {
+    page_samples: usize,
+    capacity_pages: usize,
+    len: usize,
+    provider: Box<dyn PageProvider>,
+    state: std::cell::RefCell<PagedCacheState>,
+}
+impl PagedI16 {
+    fn new(provider: Box<dyn PageProvider>, len: usize, page_samples: usize, capacity_pages: usize) -> Self {
+        Self {
+            page_samples,
+            capacity_pages: capacity_pages.max(1),
+            len,
+            provider,
+            state: std::cell::RefCell::new(PagedCacheState {
+                pages: HashMap::new(),
+                lru: VecDeque::new(),
+            }),
+        }
+    }
+    fn page_of(&self, idx: usize) -> usize { idx / self.page_samples }
+    fn ensure_page(&self, p: usize) {
+        let mut st = self.state.borrow_mut();
+        if st.pages.contains_key(&p) { // touch LRU
+            if let Some(pos) = st.lru.iter().position(|&x| x == p) {
+                st.lru.remove(pos);
+            }
+            st.lru.push_back(p);
+            return;
+        }
+        // eviction
+        if st.pages.len() >= self.capacity_pages {
+            if let Some(evict) = st.lru.pop_front() {
+                st.pages.remove(&evict);
+            }
+        }
+        let data = self.provider.read_page(p, self.page_samples);
+        st.pages.insert(p, data);
+        st.lru.push_back(p);
+    }
+    fn get(&self, idx: usize) -> i16 {
+        if idx >= self.len { return 0; }
+        let p = self.page_of(idx);
+        self.ensure_page(p);
+        let st = self.state.borrow();
+        let base = p * self.page_samples;
+        st.pages.get(&p).and_then(|v| v.get(idx - base)).copied().unwrap_or(0)
+    }
+    fn prefetch_range(&self, start: usize, count: usize) {
+        if count == 0 { return; }
+        let end = (start.saturating_add(count)).min(self.len);
+        if end <= start { return; }
+        let p0 = self.page_of(start);
+        let p1 = self.page_of(end - 1);
+        for p in p0..=p1 {
+            self.ensure_page(p);
+        }
+    }
+}
+
+/// A small helper that can be either owned RAM, an mmapped slice, or a paged view.
 #[derive(Clone)]
 enum SliceI16 {
     Owned(Vec<i16>),
     Mapped { map: Arc<memmap2::Mmap>, byte_offset: usize, len: usize },
+    Paged { inner: Arc<PagedI16> },
 }
 impl SliceI16 {
     fn len(&self) -> usize {
         match self {
             SliceI16::Owned(v) => v.len(),
             SliceI16::Mapped { len, .. } => *len,
+            SliceI16::Paged { inner } => inner.len,
         }
+    }
+    fn get(&self, idx: usize) -> i16 {
+        match self {
+            SliceI16::Owned(v) => *v.get(idx).unwrap_or(&0),
+            SliceI16::Mapped { map, byte_offset, len } => unsafe {
+                if idx >= *len { return 0; }
+                let ptr = (map.as_ptr().add(*byte_offset)) as *const i16;
+                *ptr.add(idx)
+            },
+            SliceI16::Paged { inner } => inner.get(idx),
+        }
+    }
+    fn prefetch_range(&self, start: usize, count: usize) {
+        if let SliceI16::Paged { inner } = self {
+            inner.prefetch_range(start, count);
+        }
+        // Owned/Mapped: no-op (already resident).
     }
     fn as_slice(&self) -> &[i16] {
         match self {
@@ -198,19 +311,21 @@ impl SliceI16 {
             SliceI16::Mapped { map, byte_offset, len } => unsafe {
                 std::slice::from_raw_parts((map.as_ptr().add(*byte_offset)) as *const i16, *len)
             },
+            SliceI16::Paged { .. } => panic!("Paged storage does not expose a full contiguous slice"),
         }
     }
     fn as_mut_slice(&mut self) -> Option<&mut [i16]> {
         match self {
             SliceI16::Owned(v) => Some(v.as_mut_slice()),
             SliceI16::Mapped { .. } => None,
+            SliceI16::Paged { .. } => None,
         }
     }
     fn set(&mut self, idx: usize, v: i16) {
         if let Some(s) = self.as_mut_slice() {
             s[idx] = v;
         } else {
-            panic!("Attempt to mutate read-only (mapped) samples/LUTs");
+            panic!("Attempt to mutate read-only slice");
         }
     }
 }
@@ -275,6 +390,17 @@ impl SampleBlock {
             let prev_items = prev.mins.len();
             if prev_items == 0 { break; }
             let items = (prev_items + LOD_FACTOR - 1) / LOD_FACTOR;
+            if items == 1 { // no benefit to coarser-within-block beyond this
+                let pmins = prev.mins.as_slice(); let pmaxs = prev.maxs.as_slice();
+                let mut mn = i16::MAX; let mut mx = i16::MIN;
+                for j in 0..prev_items { let a = pmins[j]; if a < mn { mn = a; } let b = pmaxs[j]; if b > mx { mx = b; } }
+                self.luts.push(LutLevelSlice {
+                    stride: next_stride,
+                    mins: SliceI16::Owned(vec![mn]),
+                    maxs: SliceI16::Owned(vec![mx]),
+                });
+                break;
+            }
             let mut mins = vec![i16::MAX; items];
             let mut maxs = vec![i16::MIN; items];
             let pmins = prev.mins.as_slice();
@@ -389,9 +515,8 @@ impl SoundChannel {
         fn scan_raw(block: &SampleBlock, start: usize, count: usize) -> (i16, i16) {
             let mut mn = i16::MAX; let mut mx = i16::MIN;
             let end = (start + count).min(block.len);
-            let s = block.samples.as_slice();
             for i in start..end {
-                let v = s[i];
+                let v = block.samples.get(i);
                 if v < mn { mn = v; }
                 if v > mx { mx = v; }
             }
@@ -417,6 +542,8 @@ impl SoundChannel {
             let head = boundary.saturating_sub(pos.sample_idx).min(remaining);
             if head > 0 {
                 if lvl == 0 {
+                    // explicit prefetch of PCM head
+                    block.samples.prefetch_range(pos.sample_idx, head);
                     let (a,b) = scan_raw(block, pos.sample_idx, head);
                     acc(mn_out, mx_out, a, b);
                 } else {
@@ -432,11 +559,14 @@ impl SoundChannel {
             let items_in_block = ((block.len + stride - 1) / stride).saturating_sub(cur_item);
             let take_items = (remaining / stride).min(items_in_block);
             if take_items > 0 {
-                let mins = block.luts[lvl].mins.as_slice();
-                let maxs = block.luts[lvl].maxs.as_slice();
+                // prefetch LUT spans deterministically
+                block.luts[lvl].mins.prefetch_range(cur_item, take_items);
+                block.luts[lvl].maxs.prefetch_range(cur_item, take_items);
                 for i in 0..take_items {
                     let idx = cur_item + i;
-                    acc(mn_out, mx_out, mins[idx], maxs[idx]);
+                    let a = block.luts[lvl].mins.get(idx);
+                    let b = block.luts[lvl].maxs.get(idx);
+                    acc(mn_out, mx_out, a, b);
                 }
                 let adv = take_items * stride;
                 if let Some(b) = ch.increment_sound_pos(&mut pos, adv) { block = b; } else { return; }
@@ -446,8 +576,25 @@ impl SoundChannel {
 
             // 3) Cross-block spill or tail < stride: refine via finer level/raw
             if lvl == 0 {
-                let (a,b) = scan_raw(block, pos.sample_idx, remaining);
-                acc(mn_out, mx_out, a, b);
+                // Consume raw tail possibly spanning multiple blocks with explicit prefetch.
+                let mut p = pos;
+                let mut rem = remaining;
+                let mut blk = block;
+                while rem > 0 {
+                    let avail = blk.len.saturating_sub(p.sample_idx);
+                    let take = rem.min(avail);
+                    if take == 0 { break; }
+                    blk.samples.prefetch_range(p.sample_idx, take);
+                    let (a,b) = scan_raw(blk, p.sample_idx, take);
+                    acc(mn_out, mx_out, a, b);
+                    rem -= take;
+                    if rem == 0 { break; }
+                    if let Some(nb) = ch.increment_sound_pos(&mut p, take) {
+                        blk = nb;
+                    } else {
+                        break;
+                    }
+                }
             } else {
                 gather(ch, pos, remaining, finer, mn_out, mx_out);
             }
@@ -698,8 +845,8 @@ impl Sound {
                     let items = lvl.mins.len() as u32;
                     f.write_all(&stride.to_le_bytes())?;
                     f.write_all(&items.to_le_bytes())?;
-                    f.write_all(bytemuck::cast_slice(lvl.mins.as_slice()))?;
-                    f.write_all(bytemuck::cast_slice(lvl.maxs.as_slice()))?;
+                    f.write_all(bytemuck::cast_slice(match &lvl.mins { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Mapped{..}=>lvl.mins.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
+                    f.write_all(bytemuck::cast_slice(match &lvl.maxs { SliceI16::Owned(v)=>v.as_slice(), SliceI16::Mapped{..}=>lvl.maxs.as_slice(), SliceI16::Paged{..}=>panic!("unexpected paged at persist") }))?;
                 }
             }
         }
@@ -769,11 +916,22 @@ impl Sound {
                     let maxs_bytes = items * std::mem::size_of::<i16>();
                     if off + maxs_bytes > data.len() { return Err(anyhow!("cache truncated")); }
                     off += maxs_bytes;
-                    luts.push(LutLevelSlice {
-                        stride,
-                        mins: SliceI16::Mapped { map: map.clone(), byte_offset: mins_off, len: items },
-                        maxs: SliceI16::Mapped { map: map.clone(), byte_offset: maxs_off, len: items },
-                    });
+                    // Build paged views for LUTs (deterministic caching).
+                    let lut_page = 4096;      // items per page for LUTs
+                    let lut_cap  = 32;        // ~32 pages in cache
+                    let mins_paged = SliceI16::Paged {
+                        inner: Arc::new(PagedI16::new(
+                            Box::new(MmapPageProvider { map: map.clone(), byte_offset: mins_off, len: items }),
+                            items, lut_page, lut_cap,
+                        ))
+                    };
+                    let maxs_paged = SliceI16::Paged {
+                        inner: Arc::new(PagedI16::new(
+                            Box::new(MmapPageProvider { map: map.clone(), byte_offset: maxs_off, len: items }),
+                            items, lut_page, lut_cap,
+                        ))
+                    };
+                    luts.push(LutLevelSlice { stride, mins: mins_paged, maxs: maxs_paged });
                 }
                 mapped_blocks.push(SampleBlock {
                     samples: SliceI16::Mapped { map: map.clone(), byte_offset: pcm_off, len },
