@@ -1672,6 +1672,19 @@ struct CircleUniform {
     tint: [f32;4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineInstance { x0: f32, y0: f32, x1: f32, y1: f32 } // 16 bytes
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineUniform {
+    viewport: [f32;2],   // (w,h)
+    thickness_px: f32,   // line thickness in pixels
+    _pad: f32,
+    tint: [f32;4],
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RectUniform {
@@ -1798,6 +1811,70 @@ fn fs_circle(in: VSOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const LINE_WGSL: &str = r#"
+struct UL { viewport: vec2<f32>, thickness_px: f32, _pad: f32, tint: vec4<f32> };
+@group(0) @binding(0) var<uniform> U : UL;
+
+struct VSOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) p_px: vec2<f32>,
+  @location(1) a_px: vec2<f32>,
+  @location(2) b_px: vec2<f32>,
+}
+
+fn px_to_ndc(p: vec2<f32>) -> vec2<f32> {
+  let nx = (p.x / U.viewport.x) * 2.0 - 1.0;
+  let ny = 1.0 - (p.y / U.viewport.y) * 2.0;
+  return vec2<f32>(nx, ny);
+}
+
+@vertex
+fn vs_line(@builtin(vertex_index) v: u32,
+           @location(0) x0: f32,
+           @location(1) y0: f32,
+           @location(2) x1: f32,
+           @location(3) y1: f32) -> VSOut {
+  let a = vec2<f32>(x0, y0);
+  let b = vec2<f32>(x1, y1);
+  let margin = U.thickness_px * 0.5 + 2.0; // AA fringe
+  let minp = min(a, b) - vec2<f32>(margin, margin);
+  let maxp = max(a, b) + vec2<f32>(margin, margin);
+
+  var p: vec2<f32>;
+  switch v {
+    case 0u: { p = vec2<f32>(minp.x, minp.y); }
+    case 1u: { p = vec2<f32>(maxp.x, minp.y); }
+    case 2u: { p = vec2<f32>(maxp.x, maxp.y); }
+    case 3u: { p = vec2<f32>(minp.x, minp.y); }
+    case 4u: { p = vec2<f32>(maxp.x, maxp.y); }
+    default:{ p = vec2<f32>(minp.x, maxp.y); }
+  }
+  var o: VSOut;
+  o.pos  = vec4<f32>(px_to_ndc(p), 0.0, 1.0);
+  o.p_px = p;
+  o.a_px = a;
+  o.b_px = b;
+  return o;
+}
+
+@fragment
+fn fs_line(in: VSOut) -> @location(0) vec4<f32> {
+  let a = in.a_px;
+  let b = in.b_px;
+  let p = in.p_px;
+  let ba = b - a;
+  let pa = p - a;
+  let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  let nearest = a + h * ba;
+  let d = length(p - nearest);
+  let r = 0.5 * U.thickness_px;
+  let fw = fwidth(d);
+  let alpha = 1.0 - smoothstep(r - fw, r + fw, d);
+  if (alpha < 0.001) { discard; }
+  return vec4<f32>(U.tint.rgb, alpha * U.tint.a);
+}
+"#;
+
 struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -1822,6 +1899,12 @@ struct Gpu {
     circle_bind: wgpu::BindGroup,
     circle_vbuf: wgpu::Buffer,   // per-instance CircleInstance
     circle_capacity: u32,
+    // resources for polyline
+    line_pipeline: wgpu::RenderPipeline,
+    line_uniform: wgpu::Buffer,
+    line_bind: wgpu::BindGroup,
+    line_vbuf: wgpu::Buffer,     // per-instance LineInstance
+    line_capacity: u32,
     size: PhysicalSize<u32>,
 }
 impl Gpu {
@@ -1924,7 +2007,8 @@ impl Gpu {
                 entry_point: Some("fs_cols"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
-                    blend: None, // opaque
+                    // crossfade columns with curve at high zoom
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -2113,6 +2197,86 @@ impl Gpu {
             mapped_at_creation: false,
         });
 
+        // --- Line (polyline) pipeline & resources
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("line.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(LINE_WGSL.into()),
+        });
+        let line_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("line layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let line_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("line pl"),
+            bind_group_layouts: &[&line_layout],
+            push_constant_ranges: &[],
+        });
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("line pipeline"),
+            layout: Some(&line_pl),
+            vertex: wgpu::VertexState {
+                module: &line_shader,
+                entry_point: Some("vs_line"),
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<LineInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 0,  shader_location: 0 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4,  shader_location: 1 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 8,  shader_location: 2 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 12, shader_location: 3 },
+                        ],
+                    }
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &line_shader,
+                entry_point: Some("fs_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let line_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("line uniform"),
+            size: std::mem::size_of::<LineUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let line_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("line bind"),
+            layout: &line_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: line_uniform.as_entire_binding() }],
+        });
+        let line_initial_cap = 2048u32;
+        let line_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("line vbuf"),
+            size: (line_initial_cap as u64) * (std::mem::size_of::<LineInstance>() as u64),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             surface,
             device,
@@ -2133,6 +2297,11 @@ impl Gpu {
             circle_bind,
             circle_vbuf,
             circle_capacity: circle_initial_cap,
+            line_pipeline,
+            line_uniform,
+            line_bind,
+            line_vbuf,
+            line_capacity: line_initial_cap,
             size,
         })
     }
@@ -2169,6 +2338,16 @@ impl Gpu {
             mapped_at_creation: false,
         });
     }
+    fn ensure_line_capacity(&mut self, need: u32) {
+        if need <= self.line_capacity { return; }
+        self.line_capacity = need.next_power_of_two();
+        self.line_vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("line vbuf (resized)"),
+            size: (self.line_capacity as u64) * (std::mem::size_of::<LineInstance>() as u64),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+    }
 
     fn resize(&mut self, new_size: PhysicalSize<u32>) -> Result<()> {
         if new_size.width > 0 && new_size.height > 0 {
@@ -2194,6 +2373,10 @@ impl Gpu {
         dots: &Vec<CircleInstance>,
         dot_color: [f32;4],
         sample_spacing_px: f32,
+        lines: &Vec<LineInstance>,
+        line_color: [f32;4],
+        line_thickness_px: f32,
+        columns_alpha: f32,
     ) -> Result<()> {
         let frame = self.surface.get_current_texture().map_err(|e| anyhow!("get_current_texture: {e}"))?;
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2238,7 +2421,7 @@ impl Gpu {
             // bind the slice corresponding to this channel
             rpass.set_vertex_buffer(0, self.cols_vbuf.slice(byte_off..byte_off + byte_len));
 
-            let tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, 1.0];
+            let tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, columns_alpha];
             let cu = ColUniform { viewport: vp, x_offset: 0.0, _pad: 0.0, tint };
             self.queue.write_buffer(&self.cols_uniform, 0, bytemuck::bytes_of(&cu));
             rpass.set_bind_group(0, &self.cols_bind, &[]);
@@ -2246,6 +2429,20 @@ impl Gpu {
             rpass.draw(0..6, 0..(count as u32));
 
             base_item += count;
+        }
+
+        // --- Smooth curve (polyline) overlay
+        if !lines.is_empty() {
+            self.ensure_line_capacity(lines.len() as u32);
+            self.queue.write_buffer(&self.line_vbuf, 0, bytemuck::cast_slice(lines));
+
+            let lu = LineUniform { viewport: vp, thickness_px: line_thickness_px, _pad: 0.0, tint: line_color };
+            self.queue.write_buffer(&self.line_uniform, 0, bytemuck::bytes_of(&lu));
+
+            rpass.set_pipeline(&self.line_pipeline);
+            rpass.set_bind_group(0, &self.line_bind, &[]);
+            rpass.set_vertex_buffer(0, self.line_vbuf.slice(..(lines.len() as u64 * std::mem::size_of::<LineInstance>() as u64)));
+            rpass.draw(0..6, 0..(lines.len() as u32));
         }
 
         // --- Sample dots (optional)
@@ -2509,10 +2706,11 @@ impl ApplicationHandler for App {
                     }
                 }
 
-                // Generate dots for visible samples
+                // Generate dots for visible samples + smooth curve segments
                 self.widget.dots_scratch.clear();
                 let dots = &mut self.widget.dots_scratch;
                 let mut sample_spacing = 1.0f32; // passed to the shader
+                let mut line_segments: Vec<LineInstance> = Vec::with_capacity(2048);
 
                 if let Some(sref) = self.widget.sound.as_ref() {
                     let sample_dx_px = (1.0 / self.widget.h_zoom_ratio) as f32; // px between adjacent samples
@@ -2539,6 +2737,8 @@ impl ApplicationHandler for App {
                                 let mut abs_idx = s0;
                                 let y_mid = (self.widget.top + channel_height * (chan_idx as i32) + channel_height / 2) as f64;
 
+                                // Collect (x,y) points per channel for curve building
+                                let mut pts: Vec<[f32;2]> = Vec::with_capacity(remaining.min(8192));
                                 while remaining > 0 && pos.block_idx < ch.blocks.len() {
                                     let block = &ch.blocks[pos.block_idx];
                                     let avail = block.len.saturating_sub(pos.sample_idx);
@@ -2549,17 +2749,82 @@ impl ApplicationHandler for App {
                                     for j in 0..take {
                                         let s = abs_idx + j;
                                         let x = self.widget.left as f64 + ((s as f64 - self.widget.h_offset) / self.widget.h_zoom_ratio);
-                                        if x < -4.0 || x > (self.widget.left + self.widget.width + 4) as f64 {
+                                        let x_min = self.widget.left as f64 - 4.0;
+                                        let x_max = (self.widget.left + self.widget.width + 4) as f64;
+                                        if x < x_min || x > x_max {
                                             continue;
                                         }
                                         let v = block.samples.get(pos.sample_idx + j) as f64;
                                         let y = y_mid - v * v_zoom_ratio;
                                         dots.push(CircleInstance { cx: x as f32, cy: y as f32 });
+                                        pts.push([x as f32, y as f32]);
                                     }
 
                                     remaining -= take;
                                     abs_idx += take;
                                     if ch.increment_sound_pos(&mut pos, take).is_none() { break; }
+                                }
+
+                                // Build Catmull–Rom curve segments if spacing is large enough
+                                if sample_dx_px >= 1.0 && pts.len() >= 2 {
+                                    // 1) Evaluate y at the exact left and right edges using linear interpolation.
+                                    let s_left  = self.widget.h_offset; // fractional allowed
+                                    let s_right = self.widget.h_offset + (self.widget.width as f64) * self.widget.h_zoom_ratio;
+
+                                    let x_left  = self.widget.left as f32;
+                                    let x_right = (self.widget.left + self.widget.width) as f32;
+
+                                    let mut scan_l = ch.scan_init(s_left.floor().max(0.0) as usize);
+                                    let i0 = s_left.floor().max(0.0) as usize;
+                                    let t0 = s_left - (i0 as f64);
+                                    ch.scan_advance_to(&mut scan_l, i0);
+                                    let v0 = ch.scan_sample_at(&scan_l) as f64;
+                                    let n0 = ch.scan_peek_next(&scan_l) as f64;
+                                    let y_left = y_mid - ((1.0 - t0) * v0 + t0 * n0) * v_zoom_ratio;
+
+                                    let mut scan_r = ch.scan_init(s_right.floor().max(0.0) as usize);
+                                    let i1 = s_right.floor().max(0.0) as usize;
+                                    let t1 = s_right - (i1 as f64);
+                                    ch.scan_advance_to(&mut scan_r, i1);
+                                    let v1 = ch.scan_sample_at(&scan_r) as f64;
+                                    let n1 = ch.scan_peek_next(&scan_r) as f64;
+                                    let y_right = y_mid - ((1.0 - t1) * v1 + t1 * n1) * v_zoom_ratio;
+
+                                    // 2) Prepend/append the edge points so the curve spans the full screen width.
+                                    pts.insert(0, [x_left,  y_left  as f32]);
+                                    pts.push(         [x_right, y_right as f32]);
+
+                                    // 3) Build curve segments from pts
+                                    if pts.len() >= 4 {
+                                        // Subdivide so each segment ~≤ 6 px
+                                        let seg_px = 6.0_f32;
+                                        let steps_per_edge = ((sample_dx_px / seg_px).ceil() as i32).max(1);
+                                        let mut prev = pts[0];
+                                        for i in 0..(pts.len()-1) {
+                                            let p0 = if i == 0 { pts[0] } else { pts[i-1] };
+                                            let p1 = pts[i];
+                                            let p2 = pts[i+1];
+                                            let p3 = if i+2 < pts.len() { pts[i+2] } else { pts[i+1] };
+                                            for s in 1..=steps_per_edge {
+                                                let t = (s as f32) / (steps_per_edge as f32);
+                                                let t2 = t * t;
+                                                let t3 = t2 * t;
+                                                // Catmull–Rom spline (centripetal α=0.5 approximated by uniform CR here; works nicely for audio)
+                                                let x = 0.5 * (2.0*p1[0] + (-p0[0] + p2[0]) * t + (2.0*p0[0] - 5.0*p1[0] + 4.0*p2[0] - p3[0]) * t2 + (-p0[0] + 3.0*p1[0] - 3.0*p2[0] + p3[0]) * t3);
+                                                let y = 0.5 * (2.0*p1[1] + (-p0[1] + p2[1]) * t + (2.0*p0[1] - 5.0*p1[1] + 4.0*p2[1] - p3[1]) * t2 + (-p0[1] + 3.0*p1[1] - 3.0*p2[1] + p3[1]) * t3);
+                                                line_segments.push(LineInstance { x0: prev[0], y0: prev[1], x1: x, y1: y });
+                                                prev = [x, y];
+                                            }
+                                        }
+                                    } else if pts.len() >= 2 {
+                                        // Fallback: simple straight line segments for very few points
+                                        for i in 0..(pts.len()-1) {
+                                            line_segments.push(LineInstance { 
+                                                x0: pts[i][0], y0: pts[i][1], 
+                                                x1: pts[i+1][0], y1: pts[i+1][1] 
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2570,7 +2835,14 @@ impl ApplicationHandler for App {
                 if let Some(gpu) = self.gpu.as_mut() {
                     // Match waveform color exactly: same blue as the column lines
                     let dot_color = [52.0/255.0, 152.0/255.0, 219.0/255.0, 1.0];
-                    let _ = gpu.render(&channel_spans, &rects, &dots, dot_color, sample_spacing);
+                    // Crossfade columns → curve as samples spread out (1..4 px per sample)
+                    let sdx = (1.0 / self.widget.h_zoom_ratio) as f32;
+                    let t = ((sdx - 1.0) / (4.0 - 1.0)).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t); // smoothstep
+                    let columns_alpha = 1.0 - smooth;
+                    let line_thickness_px = (sdx * 0.18).clamp(1.2, 2.6);
+                    let line_color = [52.0/255.0, 152.0/255.0, 219.0/255.0, smooth];
+                    let _ = gpu.render(&channel_spans, &rects, &dots, dot_color, sample_spacing, &line_segments, line_color, line_thickness_px, columns_alpha);
                 }
 
                 // Input one-shots are already cleared in about_to_wait. Nothing else to do here.
