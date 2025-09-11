@@ -321,6 +321,10 @@ struct SoundChannel {
     blocks: Vec<SampleBlock>,
 }
 
+/// Incremental scanner for monotonically increasing absolute sample indices.
+#[derive(Clone, Copy)]
+struct AbsScan { pos: SoundPos, abs: usize }
+
 impl SoundChannel {
     fn get_sound_pos_from_sample_idx(&self, mut sample_idx: i64) -> SoundPos {
         let mut block_idx = 0usize;
@@ -365,27 +369,46 @@ impl SoundChannel {
         self.blocks.iter().map(|b| b.len).sum()
     }
 
-    /// Get absolute sample (0..total_len-1) across blocks.
     #[inline]
-    fn get_abs_sample(&self, abs_idx: usize) -> i16 {
-        let pos = self.get_sound_pos_from_sample_idx(abs_idx as i64);
-        if pos.block_idx >= self.blocks.len() { return 0; }
-        self.blocks[pos.block_idx].samples.get(pos.sample_idx)
+    fn scan_init(&self, start_abs: usize) -> AbsScan {
+        AbsScan {
+            pos: self.get_sound_pos_from_sample_idx(start_abs as i64),
+            abs: start_abs,
+        }
     }
 
-    /// Linear interpolation at fractional sample index.
-    /// Returns a float in i16 range for sub-sample evaluation.
+    /// Advance the scanner to `target_abs` (must be >= current abs), amortized O(1).
     #[inline]
-    fn sample_linear_at(&self, s: f64) -> f64 {
-        let total = self.get_length().saturating_sub(1);
-        if total == 0 { return 0.0; }
-        let s_clamped = s.clamp(0.0, total as f64);
-        let i0 = s_clamped.floor() as isize;
-        let i1 = (i0 + 1).min(total as isize);
-        let t  = (s_clamped - (i0 as f64)) as f64;
-        let v0 = self.get_abs_sample(i0 as usize) as f64;
-        let v1 = self.get_abs_sample(i1 as usize) as f64;
-        v0 * (1.0 - t) + v1 * t
+    fn scan_advance_to(&self, scan: &mut AbsScan, target_abs: usize) {
+        if target_abs > scan.abs {
+            let step = target_abs - scan.abs;
+            let _ = self.increment_sound_pos(&mut scan.pos, step);
+            scan.abs = target_abs;
+        }
+    }
+
+    /// Read sample at current scanner position (no bounds checks beyond block tail to next block).
+    #[inline]
+    fn scan_sample_at(&self, scan: &AbsScan) -> i16 {
+        if scan.pos.block_idx >= self.blocks.len() { return 0; }
+        let b = &self.blocks[scan.pos.block_idx];
+        if scan.pos.sample_idx < b.len { b.samples.get(scan.pos.sample_idx) } else { 0 }
+    }
+
+    /// Read sample at (current abs + 1).
+    #[inline]
+    fn scan_peek_next(&self, scan: &AbsScan) -> i16 {
+        if scan.pos.block_idx >= self.blocks.len() { return 0; }
+        let b = &self.blocks[scan.pos.block_idx];
+        if scan.pos.sample_idx + 1 < b.len {
+            b.samples.get(scan.pos.sample_idx + 1)
+        } else {
+            // cross-block
+            let mut tmp = scan.clone();
+            if self.increment_sound_pos(&mut tmp.pos, 1).is_some() {
+                self.scan_sample_at(&tmp)
+            } else { self.scan_sample_at(scan) }
+        }
     }
 
 
@@ -531,13 +554,42 @@ impl SoundChannel {
         width_in_pixels: usize,
         samples_per_pixel: f64,
     ) {
-        // Sub-sample continuous path: treat each pixel as a tiny interval.
+        // Sub-sample continuous path: amortized O(1) per pixel, no re-scans.
         if samples_per_pixel < 1.0 {
+            let total = self.get_length().saturating_sub(1);
+            if total == 0 { mins.fill(0); maxes.fill(0); return; }
+            let mut scan = self.scan_init(start_sample_idx_f.floor().max(0.0) as usize);
+
             for x in 0..width_in_pixels {
                 let s0 = start_sample_idx_f + (x as f64) * samples_per_pixel;
-                let s1 = s0 + samples_per_pixel;
-                let y0 = self.sample_linear_at(s0);
-                let y1 = self.sample_linear_at(s1);
+                let s1 = (s0 + samples_per_pixel).min(total as f64);
+
+                // y0
+                let i0 = s0.floor() as usize;
+                let t0 = s0 - (i0 as f64);
+                self.scan_advance_to(&mut scan, i0);
+                // tiny, deterministic prefetch around i0
+                if scan.pos.block_idx < self.blocks.len() {
+                    let b = &self.blocks[scan.pos.block_idx];
+                    b.samples.prefetch_range(scan.pos.sample_idx, 2);
+                }
+                let v0 = self.scan_sample_at(&scan) as f64;
+                let n0 = self.scan_peek_next(&scan) as f64;
+                let y0 = v0 * (1.0 - t0) + n0 * t0;
+
+                // y1 (use a copy so the main scanner stays at i0 for the next pixel)
+                let i1 = s1.floor() as usize;
+                let t1 = s1 - (i1 as f64);
+                let mut scan2 = scan;
+                self.scan_advance_to(&mut scan2, i1);
+                if scan2.pos.block_idx < self.blocks.len() {
+                    let b = &self.blocks[scan2.pos.block_idx];
+                    b.samples.prefetch_range(scan2.pos.sample_idx, 2);
+                }
+                let v1 = self.scan_sample_at(&scan2) as f64;
+                let n1 = self.scan_peek_next(&scan2) as f64;
+                let y1 = v1 * (1.0 - t1) + n1 * t1;
+
                 let (mnf, mxf) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
                 // convert to i16, clamped
                 let mn = mnf.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
@@ -1203,6 +1255,7 @@ struct SoundWidget {
 
     // Dots layer (optional)
     show_sample_dots: bool,
+    dots_scratch: Vec<CircleInstance>,
 
     // Data
     sound: Option<Sound>,
@@ -1247,6 +1300,7 @@ impl SoundWidget {
             display_mins: vec![],
             display_maxes: vec![],
             show_sample_dots: true,     // optional layer: on by default; press 'D' to toggle
+            dots_scratch: Vec::with_capacity(4096),
             sound: None,
             can_sleep_hint: false,
         }
@@ -1607,7 +1661,7 @@ struct ColUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct CircleInstance { cx: f32, cy: f32, r: f32, _pad: f32 }
+struct CircleInstance { cx: f32, cy: f32 } // 8 bytes
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1703,8 +1757,7 @@ fn px_to_ndc(p: vec2<f32>) -> vec2<f32> {
 @vertex
 fn vs_circle(@builtin(vertex_index) v: u32,
              @location(0) cx: f32,
-             @location(1) cy: f32,
-             @location(2) _r_in: f32) -> VSOut {
+             @location(1) cy: f32) -> VSOut {
   // Two triangles (6 verts) covering a square around the circle center.
   var offs: vec2<f32>;
   switch v {
@@ -2018,10 +2071,8 @@ impl Gpu {
                         array_stride: std::mem::size_of::<CircleInstance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &[
-                            // cx, cy, r
-                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 0,  shader_location: 0 },
-                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4,  shader_location: 1 },
-                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 8,  shader_location: 2 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 0, shader_location: 0 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4, shader_location: 1 },
                         ],
                     }
                 ],
@@ -2459,7 +2510,8 @@ impl ApplicationHandler for App {
                 }
 
                 // Generate dots for visible samples
-                let mut dots: Vec<CircleInstance> = Vec::new();
+                self.widget.dots_scratch.clear();
+                let dots = &mut self.widget.dots_scratch;
                 let mut sample_spacing = 1.0f32; // passed to the shader
 
                 if let Some(sref) = self.widget.sound.as_ref() {
@@ -2502,7 +2554,7 @@ impl ApplicationHandler for App {
                                         }
                                         let v = block.samples.get(pos.sample_idx + j) as f64;
                                         let y = y_mid - v * v_zoom_ratio;
-                                        dots.push(CircleInstance { cx: x as f32, cy: y as f32, r: 0.0, _pad: 0.0 });
+                                        dots.push(CircleInstance { cx: x as f32, cy: y as f32 });
                                     }
 
                                     remaining -= take;
