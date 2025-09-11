@@ -1203,9 +1203,6 @@ struct SoundWidget {
 
     // Dots layer (optional)
     show_sample_dots: bool,
-    dot_base_radius_px: f32,  // minimum on-screen radius
-    dot_max_radius_px: f32,   // hard clamp even at extreme zoom
-    dots_enable_spp: f64,     // only draw dots when samples-per-pixel <= this
 
     // Data
     sound: Option<Sound>,
@@ -1217,6 +1214,7 @@ impl SoundWidget {
     // Allow much deeper zoom-in (smaller samples-per-pixel).
     // 1/4096 ≈ 0.000244 => up to ~4096 px per sample at maximum zoom.
     const MIN_SPP: f64 = 1.0 / 4096.0;
+    const DOTS_MIN_SPACING_PX: f32 = 0.75; // only draw dots if samples are ≥0.75 px apart
     
     fn is_animating(&self, input: &InputState) -> bool {
         const EPS: f64 = 0.0008;
@@ -1249,9 +1247,6 @@ impl SoundWidget {
             display_mins: vec![],
             display_maxes: vec![],
             show_sample_dots: true,     // optional layer: on by default; press 'D' to toggle
-            dot_base_radius_px: 1.25,   // small but visible
-            dot_max_radius_px: 3.0,     // elegant cap
-            dots_enable_spp: 0.95,      // only when zoomed-in enough
             sound: None,
             can_sleep_hint: false,
         }
@@ -1618,7 +1613,7 @@ struct CircleInstance { cx: f32, cy: f32, r: f32, _pad: f32 }
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CircleUniform {
     viewport: [f32;2],   // (w,h)
-    max_r: f32,          // safety clamp in-shader
+    sample_spacing_px: f32, // pixels between samples (for smooth fade-in)
     _pad: f32,
     tint: [f32;4],
 }
@@ -1690,12 +1685,13 @@ fn fs_rect(in: VSOut) -> @location(0) vec4<f32> { return in.color; }
 "#;
 
 const CIRCLE_WGSL: &str = r#"
-struct UC { viewport: vec2<f32>, max_r: f32, _pad: f32, tint: vec4<f32> };
+struct UC { viewport: vec2<f32>, sample_spacing_px: f32, _pad: f32, tint: vec4<f32> };
 @group(0) @binding(0) var<uniform> U : UC;
 
 struct VSOut {
   @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
+  // Pixel-space offset from the circle center (so derivatives are in pixels)
+  @location(0) d_px: vec2<f32>,
 }
 
 fn px_to_ndc(p: vec2<f32>) -> vec2<f32> {
@@ -1708,8 +1704,8 @@ fn px_to_ndc(p: vec2<f32>) -> vec2<f32> {
 fn vs_circle(@builtin(vertex_index) v: u32,
              @location(0) cx: f32,
              @location(1) cy: f32,
-             @location(2) r_in: f32) -> VSOut {
-  // 6 vertices per instance (two triangles)
+             @location(2) _r_in: f32) -> VSOut {
+  // Two triangles (6 verts) covering a square around the circle center.
   var offs: vec2<f32>;
   switch v {
     case 0u: { offs = vec2<f32>(-1.0, -1.0); }
@@ -1719,21 +1715,33 @@ fn vs_circle(@builtin(vertex_index) v: u32,
     case 4u: { offs = vec2<f32>( 1.0,  1.0); }
     default:{ offs = vec2<f32>(-1.0,  1.0); }
   }
-  let r = min(r_in, U.max_r);
-  let p = vec2<f32>(cx, cy) + offs * r;
+
+  // Radius grows in *lock step* with zoom: r = 0.5 * spacing (capped).
+  let max_dot_radius_px = 3.0;               // hard cap (match app preference)
+  let r_px = min(0.5 * U.sample_spacing_px, max_dot_radius_px);
+
+  // Pad the billboard so AA edge isn't clipped.
+  let extent = r_px + 2.0;                   // 2px margin for AA fringe
+  let p = vec2<f32>(cx, cy) + offs * extent;
+
   var o: VSOut;
-  o.pos = vec4<f32>(px_to_ndc(p), 0.0, 1.0);
-  o.uv  = offs;          // -1..1 quad space for SDF
+  o.pos  = vec4<f32>(px_to_ndc(p), 0.0, 1.0);
+  o.d_px = offs * extent;                    // pixel-space delta from center
   return o;
 }
 
 @fragment
 fn fs_circle(in: VSOut) -> @location(0) vec4<f32> {
-  let d  = length(in.uv);              // 1.0 at circle border
-  let fw = fwidth(d);                  // screen-space derivative
-  let a  = 1.0 - smoothstep(1.0 - fw, 1.0 + fw, d);
-  if (a < 0.001) { discard; }
-  return vec4<f32>(U.tint.rgb, U.tint.a * a);
+  let max_dot_radius_px = 3.0;
+  let r_px = min(0.5 * U.sample_spacing_px, max_dot_radius_px);
+
+  // Pixel-space distance + derivative AA → perfectly round at any size.
+  let d  = length(in.d_px);
+  let fw = fwidth(d);
+  let alpha = 1.0 - smoothstep(r_px - fw, r_px + fw, d);
+  if (alpha < 0.001) { discard; }
+
+  return vec4<f32>(U.tint.rgb, alpha * U.tint.a);
 }
 "#;
 
@@ -2134,7 +2142,7 @@ impl Gpu {
         rects: &Vec<([f32;2], [f32;2], [f32;4])>,
         dots: &Vec<CircleInstance>,
         dot_color: [f32;4],
-        dot_max_r: f32,
+        sample_spacing_px: f32,
     ) -> Result<()> {
         let frame = self.surface.get_current_texture().map_err(|e| anyhow!("get_current_texture: {e}"))?;
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2194,7 +2202,7 @@ impl Gpu {
             self.ensure_circle_capacity(dots.len() as u32);
             self.queue.write_buffer(&self.circle_vbuf, 0, bytemuck::cast_slice(dots));
 
-            let cu = CircleUniform { viewport: vp, max_r: dot_max_r, _pad: 0.0, tint: dot_color };
+            let cu = CircleUniform { viewport: vp, sample_spacing_px, _pad: 0.0, tint: dot_color };
             self.queue.write_buffer(&self.circle_uniform, 0, bytemuck::bytes_of(&cu));
 
             rpass.set_pipeline(&self.circle_pipeline);
@@ -2402,11 +2410,14 @@ impl ApplicationHandler for App {
                         for x in 0..(self.widget.width as usize) {
                             let maxv = self.widget.display_maxes[x] as f64;
                             let minv = self.widget.display_mins[x] as f64;
-                            let vline_len = ((maxv - minv) * v_zoom_ratio).ceil();
-                            let y_top = (y_mid - maxv * v_zoom_ratio).ceil();
-                            let y_bot = (y_top + vline_len).clamp(0.0, self.widget.height as f64);
-                            let (y0, y1) = if y_top <= y_bot { (y_top, y_bot) } else { (y_bot, y_top) };
-                            spans[x] = ColSpan { y_min: y0 as f32, y_max: y1 as f32 };
+                            let y0 = y_mid - maxv * v_zoom_ratio;
+                            let y1 = y_mid - minv * v_zoom_ratio;
+
+                            // Keep within framebuffer bounds, but do NOT round to integers.
+                            let y_min = y0.min(y1).max(0.0);
+                            let y_max = y0.max(y1).min(self.widget.height as f64);
+
+                            spans[x] = ColSpan { y_min: y_min as f32, y_max: y_max as f32 };
                         }
                         channel_spans.push(spans);
                         // midlines
@@ -2449,20 +2460,20 @@ impl ApplicationHandler for App {
 
                 // Generate dots for visible samples
                 let mut dots: Vec<CircleInstance> = Vec::new();
+                let mut sample_spacing = 1.0f32; // passed to the shader
+
                 if let Some(sref) = self.widget.sound.as_ref() {
-                    // Only if enabled and zoomed-in enough (<= spp threshold)
-                    if self.widget.show_sample_dots && self.widget.h_zoom_ratio <= self.widget.dots_enable_spp {
+                    let sample_dx_px = (1.0 / self.widget.h_zoom_ratio) as f32; // px between adjacent samples
+                    if self.widget.show_sample_dots && sample_dx_px >= SoundWidget::DOTS_MIN_SPACING_PX {
                         let total_len = sref.channels.get(0).map(|c| c.get_length()).unwrap_or(0);
                         if total_len > 0 {
                             // Visible absolute sample range [s0, s1)
                             let s0 = self.widget.h_offset.floor().max(0.0) as usize;
-                            let s1 = ((self.widget.h_offset + (self.widget.width as f64) * self.widget.h_zoom_ratio)
-                                     .ceil() as usize + 1).min(total_len);
+                            let s1 = ((self.widget.h_offset
+                                    + (self.widget.width as f64) * self.widget.h_zoom_ratio)
+                                    .ceil() as usize + 1).min(total_len);
 
-                            // pixel-space parameters
-                            let sample_dx_px = (1.0 / self.widget.h_zoom_ratio) as f32;       // px between samples
-                            let mut r_px = (0.25 * sample_dx_px).max(self.widget.dot_base_radius_px);
-                            r_px = r_px.min(self.widget.dot_max_radius_px);
+                            sample_spacing = sample_dx_px;
 
                             let num_channels = sref.num_channels.max(1) as i32;
                             let height = self.widget.height.max(1) as f64;
@@ -2471,11 +2482,9 @@ impl ApplicationHandler for App {
 
                             for chan_idx in 0..sref.num_channels {
                                 let ch = &sref.channels[chan_idx];
-                                // Walk blocks just like the LUT path, but only for [s0..s1)
                                 let mut remaining = s1.saturating_sub(s0);
                                 let mut pos = ch.get_sound_pos_from_sample_idx(s0 as i64);
                                 let mut abs_idx = s0;
-                                // Midline of this channel
                                 let y_mid = (self.widget.top + channel_height * (chan_idx as i32) + channel_height / 2) as f64;
 
                                 while remaining > 0 && pos.block_idx < ch.blocks.len() {
@@ -2483,22 +2492,19 @@ impl ApplicationHandler for App {
                                     let avail = block.len.saturating_sub(pos.sample_idx);
                                     let take = avail.min(remaining);
 
-                                    // Request **only** what we need from PCM cache
                                     block.samples.prefetch_range(pos.sample_idx, take);
 
-                                    // Emit one circle per visible sample (keep in-bounds on x)
                                     for j in 0..take {
                                         let s = abs_idx + j;
                                         let x = self.widget.left as f64 + ((s as f64 - self.widget.h_offset) / self.widget.h_zoom_ratio);
                                         if x < -4.0 || x > (self.widget.left + self.widget.width + 4) as f64 {
-                                            continue; // trivial reject outside the viewport (with tiny slop)
+                                            continue;
                                         }
                                         let v = block.samples.get(pos.sample_idx + j) as f64;
                                         let y = y_mid - v * v_zoom_ratio;
-                                        dots.push(CircleInstance { cx: x as f32, cy: y as f32, r: r_px, _pad: 0.0 });
+                                        dots.push(CircleInstance { cx: x as f32, cy: y as f32, r: 0.0, _pad: 0.0 });
                                     }
 
-                                    // Advance
                                     remaining -= take;
                                     abs_idx += take;
                                     if ch.increment_sound_pos(&mut pos, take).is_none() { break; }
@@ -2510,9 +2516,9 @@ impl ApplicationHandler for App {
 
                 // Present
                 if let Some(gpu) = self.gpu.as_mut() {
-                    // nice subtle tint; tweak as you like
-                    let dot_color = rgba_u8(255, 255, 255, 220);
-                    let _ = gpu.render(&channel_spans, &rects, &dots, dot_color, self.widget.dot_max_radius_px);
+                    // Match waveform color exactly: same blue as the column lines
+                    let dot_color = [52.0/255.0, 152.0/255.0, 219.0/255.0, 1.0];
+                    let _ = gpu.render(&channel_spans, &rects, &dots, dot_color, sample_spacing);
                 }
 
                 // Input one-shots are already cleared in about_to_wait. Nothing else to do here.
