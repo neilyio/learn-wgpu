@@ -1217,6 +1217,19 @@ impl SoundWidget {
     // Allow much deeper zoom-in (smaller samples-per-pixel).
     // 1/4096 ≈ 0.000244 => up to ~4096 px per sample at maximum zoom.
     const MIN_SPP: f64 = 1.0 / 4096.0;
+    
+    fn is_animating(&self, input: &InputState) -> bool {
+        const EPS: f64 = 0.0008;
+        // Check if currently dragging/selecting
+        input.lmb || input.mmb || input.rmb || self.selecting ||
+        // Check if zoom/pan are converging to targets
+        (self.h_zoom_ratio - self.target_hzoom_ratio).abs() > EPS ||
+        (self.h_offset - self.target_hoffset).abs() > EPS ||
+        // Check if mouse has velocity
+        input.mouse_vel_x.abs() > EPS ||
+        // Check if playback is active
+        self.is_playing
+    }
     fn new() -> Self {
         Self {
             width: 20,
@@ -2542,7 +2555,7 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(window) = self.window.as_ref() {
-            if !self.widget.can_sleep_hint {
+            if self.widget.is_animating(&self.input) {
                 window.request_redraw();
             }
         }
