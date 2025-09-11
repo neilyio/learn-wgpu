@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Sound Shovel (WebGL2)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  html, body { margin:0; height:100%; background:#2c333b; color:#cfd8e3; font-family:system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  #ui { position:fixed; left:12px; top:10px; font-size:12px; opacity:0.85; user-select:none; }
+  canvas { display:block; width:100vw; height:100vh; }
+  a { color:#5cc8ff; text-decoration:none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  Cmd+Wheel: zoom • Scroll: pan • Space: play/pause • D: dots<br/>
+  First load builds cache; subsequent loads reuse Cache API.
+</div>
+<script type="module">
+/* ============================================================================
+   Port of scripts/waveform-track.rs to JavaScript + WebGL2
+   Structure kept nearly 1:1 with renamed idioms and typed views.
+============================================================================ */
+
+/* --------------------------- Utility ------------------------------------ */
+function srgb_u8_to_f32(c){ return c/255.0; }
+function rgba_u8(r,g,b,a){ return [srgb_u8_to_f32(r),srgb_u8_to_f32(g),srgb_u8_to_f32(b),srgb_u8_to_f32(a)]; }
+
+/* --------------------------- Constants ---------------------------------- */
+// Keep names/values identical to Rust where possible.
+const SAMPLE_MAX_V = 32767|0;
+
+const LOD_BASE = 64;
+const LOD_FACTOR = 4;
+const LOD_MAX_LEVELS = 8;
+
+const PCM_PAGE_SAMPLES = 64*1024; // ~128KB per page (i16)
+const PCM_CACHE_PAGES  = 48;      // ~6MB/channel working set
+
+/* --------------------------- Cache Storage ------------------------------- */
+// Minimal SWC layout persisted into the Cache API.
+// Header "SWC1", version=1, nch, sr, LOD_BASE, LOD_FACTOR, then
+// for each channel: blockCount, then blocks, each: len, PCM pages, LOD levels.
+const SWC_VERSION = 1;
+const CACHE_NAME = 'swc-cache-v1';
+
+// Normalize any cache key (including custom schemes like "swc://...") to a same-origin GET URL.
+function cacheRequestFor(key) {
+  const k = String(key).replace(/^[a-z]+:\/\//i, ''); // drop unsupported scheme
+  const url = new URL(`/__wavecache/${encodeURIComponent(k)}`, location.origin);
+  return new Request(url.href, { method: 'GET' });
+}
+
+async function withCache(cb){
+  const cache = await caches.open(CACHE_NAME);
+  return cb(cache);
+}
+
+/* A provider that loads/stores binary pages in Cache API under synthetic URLs.
+   Key format: swc://<clipId>/<kind>/<ch>/<block>/<pageOrLevel>/<index.bin> */
+function makeSwcUrl(clipId, parts){
+  return new URL('swc://' + [clipId, ...parts].join('/'), location.origin);
+}
+function resFromBuffer(ab){
+  return new Response(ab, { headers: { 'Content-Type':'application/octet-stream', 'Cache-Control':'no-store' }});
+}
+async function putBin(cache, url, ab){
+  // Ensure raw bytes are stored (avoid TypedArray view metadata)
+  const buf = ArrayBuffer.isView(ab)
+    ? ab.buffer.slice(ab.byteOffset, ab.byteOffset + ab.byteLength)
+    : (ab instanceof ArrayBuffer ? ab : new Uint8Array(ab).buffer);
+  await cache.put(cacheRequestFor(url), new Response(new Blob([buf], { type: 'application/octet-stream' })));
+}
+async function getBin(cache, url){
+  const res = await cache.match(cacheRequestFor(url));
+  if(!res) return null;
+  return await res.arrayBuffer();
+}
+
+/* --------------------------- Paged Storage ------------------------------- */
+class PagedCacheState {
+  constructor(){ this.pages = new Map(); this.lru = []; }
+}
+class PagedI16 {
+  constructor(provider, len, pageSamples, capacityPages){
+    this.pageSamples = pageSamples|0;
+    this.capacityPages = Math.max(1, capacityPages|0);
+    this.len = len|0;
+    this.provider = provider; // {readPage(pageIndex, pageSamples)->Promise<Int16Array>}
+    this.state = new PagedCacheState();
+  }
+  pageOf(idx){ return (idx/this.pageSamples) | 0; }
+  _touchLRU(p){
+    const i = this.state.lru.indexOf(p);
+    if(i>=0) this.state.lru.splice(i,1);
+    this.state.lru.push(p);
+  }
+  async ensurePage(p){
+    if(this.state.pages.has(p)){ this._touchLRU(p); return; }
+    if(this.state.pages.size >= this.capacityPages){
+      const evict = this.state.lru.shift();
+      if(evict!==undefined) this.state.pages.delete(evict);
+    }
+    const data = await this.provider.readPage(p, this.pageSamples);
+    this.state.pages.set(p, data);
+    this._touchLRU(p);
+  }
+  async prefetchRange(start,count){
+    const end = Math.min(this.len, start+count);
+    if(end<=start) return;
+    const p0 = this.pageOf(start), p1 = this.pageOf(end-1);
+    // Load pages in parallel, but cap concurrency to avoid jank.
+    const tasks=[];
+    for(let p=p0;p<=p1;p++) tasks.push(this.ensurePage(p));
+    // Await all; rendering waits on this prefetch before sync reads.
+    await Promise.all(tasks);
+  }
+  // Sync read (after prefetch)
+  getSync(idx){
+    if(idx<0 || idx>=this.len) return 0;
+    const p = this.pageOf(idx);
+    const buf = this.state.pages.get(p);
+    if(!buf) return 0;
+    const base = p*this.pageSamples;
+    const i = idx-base;
+    return (i>=0 && i<buf.length) ? buf[i] : 0;
+  }
+}
+
+/* SliceI16: Owned vs Paged (matches Rust enum semantics) */
+class SliceI16 {
+  static Owned(vec) { return new SliceI16('owned', vec, null); }
+  static Paged(inner){ return new SliceI16('paged', null, inner); }
+  constructor(kind, owned, paged){ this.kind=kind; this._owned=owned; this._paged=paged; }
+  len(){ return this.kind==='owned' ? this._owned.length : this._paged.len; }
+  asOwned(){ if(this.kind!=='owned') throw new Error('not owned'); return this._owned; }
+  getSync(i){ return this.kind==='owned' ? (this._owned[i]??0) : this._paged.getSync(i); }
+  async prefetchRange(start,count){ if(this.kind==='paged') await this._paged.prefetchRange(start,count); }
+  set(i,v){ if(this.kind!=='owned') throw new Error('mutate read-only'); this._owned[i]=v; }
+}
+
+/* --------------------------- LOD Structures ------------------------------ */
+class LutLevelSlice {
+  constructor(stride, mins, maxs){ this.stride=stride|0; this.mins=mins; this.maxs=maxs; }
+}
+class SampleBlock {
+  static MAX_SAMPLES = 131072;
+  constructor(){
+    this.samples = SliceI16.Owned(new Int16Array(SampleBlock.MAX_SAMPLES));
+    this.len = 0|0;
+    this.luts = []; // array of LutLevelSlice
+  }
+  sample_set(i,v){ this.samples.set(i,v); }
+  recalc_luts(){
+    this.luts.length=0;
+    if(this.len===0) return;
+    const baseStride=LOD_BASE;
+    const items0 = Math.floor((this.len + baseStride -1)/baseStride);
+    const mins0 = new Int16Array(items0).fill(32767);
+    const maxs0 = new Int16Array(items0).fill(-32768);
+    const s = this.samples.asOwned().subarray(0,this.len);
+    for(let i=0,off=0;i<items0;i++,off+=baseStride){
+      let mn=32767, mx=-32768;
+      const end=Math.min(off+baseStride, s.length);
+      for(let k=off;k<end;k++){ const v=s[k]; if(v<mn) mn=v; if(v>mx) mx=v; }
+      mins0[i]=mn; maxs0[i]=mx;
+    }
+    this.luts.push(new LutLevelSlice(baseStride, SliceI16.Owned(mins0), SliceI16.Owned(maxs0)));
+    while(this.luts.length<LOD_MAX_LEVELS){
+      const prev=this.luts[this.luts.length-1];
+      const nextStride = prev.stride*LOD_FACTOR;
+      if(nextStride>SampleBlock.MAX_SAMPLES) break;
+      const pmins = prev.mins.asOwned(), pmaxs = prev.maxs.asOwned();
+      const prevItems = pmins.length;
+      if(prevItems===0) break;
+      const items = Math.floor((prevItems+LOD_FACTOR-1)/LOD_FACTOR);
+      if(items===1){
+        let mn=32767, mx=-32768;
+        for(let j=0;j<prevItems;j++){ const a=pmins[j]; if(a<mn) mn=a; const b=pmaxs[j]; if(b>mx) mx=b; }
+        this.luts.push(new LutLevelSlice(nextStride, SliceI16.Owned(Int16Array.from([mn])), SliceI16.Owned(Int16Array.from([mx]))));
+        break;
+      }
+      const nmins = new Int16Array(items).fill(32767);
+      const nmaxs = new Int16Array(items).fill(-32768);
+      for(let i=0;i<items;i++){
+        const base=i*LOD_FACTOR, end=Math.min(base+LOD_FACTOR, prevItems);
+        let mn=32767, mx=-32768;
+        for(let j=base;j<end;j++){ const a=pmins[j]; if(a<mn) mn=a; const b=pmaxs[j]; if(b>mx) mx=b; }
+        nmins[i]=mn; nmaxs[i]=mx;
+      }
+      this.luts.push(new LutLevelSlice(nextStride, SliceI16.Owned(nmins), SliceI16.Owned(nmaxs)));
+    }
+  }
+}
+class SoundChannel {
+  constructor(){ this.blocks=[]; } // array<SampleBlock>
+  get_sound_pos_from_sample_idx(sampleIdx){
+    let idx = sampleIdx|0, block_idx=0;
+    while(block_idx < this.blocks.length){
+      const len = this.blocks[block_idx].len|0;
+      if(idx < len) break;
+      idx -= len; block_idx++;
+    }
+    return { block_idx, sample_idx: Math.max(0, idx|0) };
+  }
+  increment_sound_pos(pos, num_samples){
+    if(pos.block_idx>=this.blocks.length) return null;
+    let block=this.blocks[pos.block_idx];
+    let n=num_samples|0;
+    while(n>0){
+      if(pos.sample_idx + n < block.len){
+        pos.sample_idx += n; n=0;
+      }else{
+        const step = block.len - pos.sample_idx;
+        n -= step; pos.block_idx++;
+        if(pos.block_idx>=this.blocks.length) return null;
+        block = this.blocks[pos.block_idx]; pos.sample_idx=0;
+      }
+    }
+    return block;
+  }
+  get_length(){ return this.blocks.reduce((a,b)=>a+(b.len|0),0)|0; }
+  scan_init(startAbs){ return { pos:this.get_sound_pos_from_sample_idx(startAbs|0), abs:startAbs|0 }; }
+  scan_advance_to(scan, targetAbs){
+    if(targetAbs>scan.abs){
+      const step = (targetAbs - scan.abs)|0;
+      this.increment_sound_pos(scan.pos, step);
+      scan.abs = targetAbs|0;
+    }
+  }
+  scan_sample_at(scan){
+    if(scan.pos.block_idx>=this.blocks.length) return 0;
+    const b = this.blocks[scan.pos.block_idx];
+    return (scan.pos.sample_idx < b.len) ? b.samples.getSync(scan.pos.sample_idx) : 0;
+  }
+  scan_peek_next(scan){
+    if(scan.pos.block_idx>=this.blocks.length) return 0;
+    const b = this.blocks[scan.pos.block_idx];
+    if(scan.pos.sample_idx+1<b.len) return b.samples.getSync(scan.pos.sample_idx+1);
+    const tmp={pos:{...scan.pos}, abs:scan.abs};
+    if(this.increment_sound_pos(tmp.pos,1)) return this.scan_sample_at(tmp);
+    return this.scan_sample_at(scan);
+  }
+  pick_level_for(samples_this_px, block){
+    let best=0;
+    for(let i=0;i<block.luts.length;i++){
+      if(block.luts[i].stride <= samples_this_px) best=i; else break;
+    }
+    return best;
+  }
+  // ---- Prefetch helpers: pull everything needed for the whole visible window once.
+  async _prefetch_pcm_range(startAbs, count){
+    let pos=this.get_sound_pos_from_sample_idx(startAbs|0);
+    let remaining=count|0;
+    while(remaining>0 && pos.block_idx<this.blocks.length){
+      const blk=this.blocks[pos.block_idx];
+      const avail=Math.max(0, blk.len - pos.sample_idx);
+      const take=Math.min(remaining, avail);
+      if(take>0) await blk.samples.prefetchRange(pos.sample_idx, take);
+      remaining-=take;
+      if(!this.increment_sound_pos(pos, take)) break;
+    }
+  }
+  async _prefetch_lut_range(level, startAbs, count){
+    let pos=this.get_sound_pos_from_sample_idx(startAbs|0);
+    let remaining=count|0;
+    while(remaining>0 && pos.block_idx<this.blocks.length){
+      const blk=this.blocks[pos.block_idx];
+      const lvl=Math.min(level, blk.luts.length-1);
+      const stride=blk.luts[lvl].stride|0;
+      const avail=Math.max(0, blk.len - pos.sample_idx);
+      const take=Math.min(remaining, avail);
+      if(take>0){
+        const itemStart=Math.floor(pos.sample_idx/stride);
+        const last = pos.sample_idx + take - 1;
+        const itemEnd = Math.floor(last/stride);
+        const items=Math.max(0, itemEnd - itemStart + 1);
+        if(items>0){
+          await blk.luts[lvl].mins.prefetchRange(itemStart, items);
+          await blk.luts[lvl].maxs.prefetchRange(itemStart, items);
+        }
+      }
+      remaining-=take;
+      if(!this.increment_sound_pos(pos, take)) break;
+    }
+  }
+  async prefetch_for_display(start_sample_idx_f, width_in_pixels, samples_per_pixel){
+    const start = Math.floor(start_sample_idx_f)|0;
+
+    if(samples_per_pixel < 1.0){
+      // Small read: (width+4) samples is enough (endpoints + interpolation)
+      const need = Math.max(0, Math.ceil(width_in_pixels * samples_per_pixel) + 4);
+      await this._prefetch_pcm_range(start, need);
+      return;
+    }
+
+    // Large window: pick a level, prefetch that LUT across the whole span, and
+    // also prefetch one finer level for head/tail refinement (or PCM if lvl==0).
+    let tmp = this.get_sound_pos_from_sample_idx(start);
+    const blk = (tmp.block_idx<this.blocks.length) ? this.blocks[tmp.block_idx] : null;
+    const lvl = blk ? this.pick_level_for(Math.max(1, Math.floor(samples_per_pixel)), blk) : 0;
+    const stride = blk ? blk.luts[lvl].stride|0 : 64;
+
+    const need = Math.ceil(width_in_pixels * Math.ceil(samples_per_pixel)) + stride*2;
+
+    if(lvl===0){
+      // Base level needs raw PCM for accurate head/tail; prefetch once for the whole span.
+      await this._prefetch_pcm_range(start, need + LOD_BASE*2);
+    }else{
+      await this._prefetch_lut_range(lvl, start, need);
+      // Finer level for head/tail (max 4 items per edge)
+      await this._prefetch_lut_range(lvl-1, start, need + stride);
+    }
+  }
+
+  calc_min_max_for_range_lod_sync(pos, num_samples, lvlHint, out){
+    if(pos.block_idx>=this.blocks.length){ out.mn=0; out.mx=0; return; }
+    let block = this.blocks[pos.block_idx];
+    if(block.len===0){ out.mn=0; out.mx=0; return; }
+
+    const acc=(o,a,b)=>{ if(a<o.mn) o.mn=a; if(b>o.mx) o.mx=b; };
+
+    // Raw scan (uses getSync; assumes caller prefetch)
+    function scan_raw(blk, start, count){
+      let mn=32767, mx=-32768;
+      const end=Math.min(start+count, blk.len);
+      for(let i=start;i<end;i++){ const v=blk.samples.getSync(i); if(v<mn) mn=v; if(v>mx) mx=v; }
+      return [mn,mx];
+    }
+
+    // Recursive gather: refine head/tail with finer LOD (or raw at base)
+    const ch=this;
+    function gather(pIn, remaining, lvl, out){
+      let p={ block_idx:pIn.block_idx|0, sample_idx:pIn.sample_idx|0 };
+      while(remaining>0 && p.block_idx<ch.blocks.length){
+        const blk = ch.blocks[p.block_idx];
+        const useLvl = Math.min(lvl, blk.luts.length-1);
+        const stride = blk.luts[useLvl].stride|0;
+        const finer  = Math.max(0, useLvl-1);
+
+        // 1) Head: up to next stride boundary
+        const mod = p.sample_idx % stride;
+        const head = Math.min(remaining, mod ? (stride - mod) : 0);
+        if(head>0){
+          if(useLvl===0){
+            const [a,b]=scan_raw(blk, p.sample_idx, head); acc(out,a,b);
+          }else{
+            // Consume <=stride using next-finer level (<=4 items)
+            const subStride = Math.max(1, (stride/LOD_FACTOR)|0);
+            const first = Math.floor(p.sample_idx / subStride);
+            const items = Math.ceil(head / subStride);
+            for(let i=0;i<items;i++){
+              const idx=first+i;
+              const a=blk.luts[finer].mins.getSync(idx);
+              const b=blk.luts[finer].maxs.getSync(idx);
+              acc(out,a,b);
+            }
+          }
+          if(!ch.increment_sound_pos(p, head)) return;
+          remaining -= head;
+          if(remaining<=0) break;
+        }
+
+        // 2) Whole items at current level
+        const curItem = Math.floor(p.sample_idx/stride);
+        const itemsInBlock = Math.max(0, Math.floor((blk.len + stride -1)/stride) - curItem);
+        const takeItems = Math.min(Math.floor(remaining/stride), itemsInBlock);
+        for(let i=0;i<takeItems;i++){
+          const idx=curItem+i;
+          const a=blk.luts[useLvl].mins.getSync(idx);
+          const b=blk.luts[useLvl].maxs.getSync(idx);
+          acc(out,a,b);
+        }
+        const adv = takeItems*stride;
+        if(adv>0){
+          if(!ch.increment_sound_pos(p, adv)) return;
+          remaining -= adv;
+          if(remaining<=0) break;
+        }
+
+        // 3) Tail (< stride): refine
+        if(remaining>0){
+          if(useLvl===0){
+            const take = Math.min(remaining, blk.len - p.sample_idx);
+            if(take>0){
+              const [a,b]=scan_raw(blk, p.sample_idx, take); acc(out,a,b);
+              if(!ch.increment_sound_pos(p, take)) return;
+              remaining -= take;
+            }else{
+              // cross-block
+              if(!ch.increment_sound_pos(p, Math.min(remaining, stride))) return;
+            }
+          }else{
+            // Use finer level for what remains in this block; then loop continues
+            const subStride = Math.max(1, (stride/LOD_FACTOR)|0);
+            const tailItems = Math.ceil(Math.min(remaining, blk.len - p.sample_idx) / subStride);
+            const first = Math.floor(p.sample_idx / subStride);
+            for(let i=0;i<tailItems;i++){
+              const idx=first+i;
+              const a=blk.luts[finer].mins.getSync(idx);
+              const b=blk.luts[finer].maxs.getSync(idx);
+              acc(out,a,b);
+            }
+            const consumed = tailItems * subStride;
+            if(consumed>0){
+              if(!ch.increment_sound_pos(p, consumed)) return;
+              remaining -= consumed;
+            }else{
+              // nothing left in this block; move on
+              if(!ch.increment_sound_pos(p, Math.min(remaining, stride))) return;
+            }
+          }
+        }
+      }
+    }
+
+    // Pick level once (same as before), but gather with refinement.
+    const startBlk = this.blocks[pos.block_idx];
+    const baseLvl  = startBlk ? this.pick_level_for(Math.max(1,num_samples|0), startBlk) : 0;
+    const mm={mn:32767, mx:-32768};
+    gather({block_idx:pos.block_idx|0, sample_idx:pos.sample_idx|0}, num_samples|0, baseLvl|0, mm);
+    this.increment_sound_pos(pos, num_samples|0);
+    out.mn = mm.mn|0; out.mx = mm.mx|0;
+  }
+
+  // Entire display build: one prefetch outside + all-sync inner loop.
+  calc_display_data(start_sample_idx_f, mins, maxes, width_in_pixels, samples_per_pixel){
+    // sub-sample path (<1 spp): linear interpolate endpoints per column
+    if(samples_per_pixel<1.0){
+      const total = Math.max(0, this.get_length()-1)|0;
+      if(total===0){ mins.fill(0); maxes.fill(0); return; }
+      let scan=this.scan_init(Math.max(0, Math.floor(Math.max(0,start_sample_idx_f))|0));
+      for(let x=0;x<width_in_pixels;x++){
+        const s0 = start_sample_idx_f + x*samples_per_pixel;
+        const s1 = Math.min(total, s0 + samples_per_pixel);
+        const i0 = Math.floor(s0)|0, t0 = s0-i0;
+        this.scan_advance_to(scan, i0);
+        const v0=this.scan_sample_at(scan), n0=this.scan_peek_next(scan);
+        const y0 = v0*(1.0-t0) + n0*t0;
+
+        const i1 = Math.floor(s1)|0, t1 = s1-i1;
+        const scan2={pos:{...scan.pos}, abs:scan.abs};
+        this.scan_advance_to(scan2, i1);
+        const v1=this.scan_sample_at(scan2), n1=this.scan_peek_next(scan2);
+        const y1 = v1*(1.0-t1) + n1*t1;
+
+        let mn=Math.round(Math.min(y0,y1)); let mx=Math.round(Math.max(y0,y1));
+        mn = Math.max(-32768, Math.min(32767, mn));
+        mx = Math.max(-32768, Math.min(32767, mx));
+
+        if(x>0){
+          if(mn>maxes[x-1]){ mins[x]=maxes[x-1]+1; maxes[x]=mx; }
+          else if(mx<mins[x-1]){ maxes[x]=mins[x-1]-1; mins[x]=mn; }
+          else{ mins[x]=mn; maxes[x]=mx; }
+        }else{ mins[x]=mn; maxes[x]=mx; }
+      }
+      return;
+    }
+
+    // ≥1 spp LUT path with width error accumulation (integral + occasional +1)
+    let pos=this.get_sound_pos_from_sample_idx(Math.floor(start_sample_idx_f)|0);
+    const width_err_per_px = samples_per_pixel - Math.floor(samples_per_pixel);
+    let err=0.0;
+    // Fix level once for speed (good visual tradeoff).
+    let lvl=0;
+    if(pos.block_idx<this.blocks.length){
+      const b=this.blocks[pos.block_idx];
+      lvl=this.pick_level_for(Math.max(1, Math.floor(samples_per_pixel)|0), b);
+    }
+    for(let x=0;x<width_in_pixels;x++){
+      let samples_this_px = Math.floor(samples_per_pixel)|0;
+      if(err>1.0){ samples_this_px += 1; err -= 1.0; }
+      err += width_err_per_px;
+
+      const mm={mn:32767, mx:-32768};
+      this.calc_min_max_for_range_lod_sync(pos, Math.max(1, samples_this_px)|0, lvl, mm);
+
+      const mn=mm.mn|0, mx=mm.mx|0;
+      if(x>0){
+        if(mn>maxes[x-1]){ mins[x]=maxes[x-1]+1; maxes[x]=mx; }
+        else if(mx<mins[x-1]){ maxes[x]=mins[x-1]-1; mins[x]=mn; }
+        else{ mins[x]=mn; maxes[x]=mx; }
+      }else{ mins[x]=mn; maxes[x]=mx; }
+    }
+  }
+}
+
+class Sound {
+  constructor(){ this.channels=[]; this.num_channels=0; this.sample_rate=44100; this.cached_len=-1; this.clipId=''; }
+  get_length(){ if(this.num_channels===0) return 0; if(this.cached_len<0) this.cached_len = this.channels[0].get_length(); return this.cached_len; }
+
+  /* Try reading SWC cache for clipId; otherwise return false. */
+  static async tryLoadFromCache(clipId){
+    const s=new Sound(); s.clipId=clipId;
+    return await withCache(async cache=>{
+      const idxUrl = makeSwcUrl(clipId, ['index.json']);
+      const idxRes = await cache.match(cacheRequestFor(idxUrl));
+      if(!idxRes) return null;
+      const meta = await idxRes.json();
+      if(meta.magic!=='SWC1' || meta.version!==SWC_VERSION) return null;
+      s.num_channels = meta.nch|0;
+      s.sample_rate  = meta.sample_rate|0;
+      s.channels = Array.from({length:s.num_channels}, ()=>new SoundChannel());
+      // Rebuild paged slices
+      for(let ch=0; ch<s.num_channels; ch++){
+        const chm = meta.channels[ch];
+        const blocks=[];
+        for(let b=0;b<chm.blocks.length;b++){
+          const bm = chm.blocks[b];
+          const pcmPaged = new PagedI16({
+            readPage: async(pageIdx, pageSamples)=>{
+              const u = makeSwcUrl(clipId, ['pcm', ch, b, pageIdx+'.bin']);
+              const ab = await getBin(cache,u);
+              if(!ab) return new Int16Array(0);
+              return new Int16Array(ab);
+            }
+          }, bm.len, PCM_PAGE_SAMPLES, Math.min(PCM_CACHE_PAGES, Math.max(1, Math.ceil(bm.len/PCM_PAGE_SAMPLES))));
+          const luts=[];
+          for(let li=0;li<bm.levels.length;li++){
+            const lm = bm.levels[li];
+            const lutPageItems = 4096;
+            const capPages = 32;
+            const minsPaged = new PagedI16({
+              readPage: async(pageIdx, _pageItems)=>{
+                const u = makeSwcUrl(clipId, ['lut', ch, b, li, 'mins', pageIdx+'.bin']);
+                const ab=await getBin(cache,u); if(!ab) return new Int16Array(0);
+                return new Int16Array(ab);
+              }
+            }, lm.items, lutPageItems, capPages);
+            const maxsPaged = new PagedI16({
+              readPage: async(pageIdx, _pageItems)=>{
+                const u = makeSwcUrl(clipId, ['lut', ch, b, li, 'maxs', pageIdx+'.bin']);
+                const ab=await getBin(cache,u); if(!ab) return new Int16Array(0);
+                return new Int16Array(ab);
+              }
+            }, lm.items, lutPageItems, capPages);
+            luts.push(new LutLevelSlice(lm.stride, SliceI16.Paged(minsPaged), SliceI16.Paged(maxsPaged)));
+          }
+          const sb=new SampleBlock();
+          sb.samples = SliceI16.Paged(pcmPaged);
+          sb.len = bm.len|0;
+          sb.luts = luts;
+          blocks.push(sb);
+        }
+        s.channels[ch].blocks = blocks;
+      }
+      s.cached_len=-1;
+      return s;
+    });
+  }
+
+  /* Build SWC cache from PCM (Int16 per channel), write pages to Cache API, return mapped Sound. */
+  static async buildAndStoreCache(clipId, sampleRate, pcmByChannel){
+    const nch = pcmByChannel.length|0;
+    const channels = Array.from({length:nch}, ()=>new SoundChannel());
+    // Build blocks + LOD; then write paged PCM & LOD pages + index
+    const meta = { magic:'SWC1', version:SWC_VERSION, nch, sample_rate:sampleRate|0, lod_base:LOD_BASE, lod_factor:LOD_FACTOR, channels:[] };
+    await withCache(async cache=>{
+      for(let ch=0; ch<nch; ch++){
+        const chMeta={ blocks:[] };
+        const chBuf = pcmByChannel[ch];
+        let written=0, bIdx=0;
+        while(written < chBuf.length){
+          const sb = new SampleBlock();
+          let i=0;
+          const take = Math.min(SampleBlock.MAX_SAMPLES, chBuf.length - written);
+          while(i<take){ sb.sample_set(i, chBuf[written+i]); i++; }
+          sb.len = take|0; sb.recalc_luts();
+
+          // Write PCM pages
+          const pages = Math.max(1, Math.ceil(sb.len/PCM_PAGE_SAMPLES));
+          for(let p=0;p<pages;p++){
+            const off=p*PCM_PAGE_SAMPLES, end=Math.min(sb.len, off+PCM_PAGE_SAMPLES);
+            const slice = sb.samples.asOwned().subarray(off,end);
+            const u = makeSwcUrl(clipId, ['pcm', ch, bIdx, p+'.bin']);
+            await putBin(cache, u, slice.buffer.slice(slice.byteOffset, slice.byteOffset+slice.byteLength));
+          }
+
+          // Write LUT levels paged (4096 items/page)
+          const levelsMeta=[];
+          for(let li=0; li<sb.luts.length; li++){
+            const lvl = sb.luts[li];
+            const items = lvl.mins.asOwned().length|0;
+            const stride=lvl.stride|0;
+            const lutPageItems=4096;
+            const pagesM = Math.max(1, Math.ceil(items/lutPageItems));
+            for(let p=0;p<pagesM;p++){
+              const off=p*lutPageItems, end=Math.min(items, off+lutPageItems);
+              const mins = lvl.mins.asOwned().subarray(off,end);
+              const maxs = lvl.maxs.asOwned().subarray(off,end);
+              const um = makeSwcUrl(clipId, ['lut', ch, bIdx, li, 'mins', p+'.bin']);
+              const ux = makeSwcUrl(clipId, ['lut', ch, bIdx, li, 'maxs', p+'.bin']);
+              await putBin(cache, um, mins.buffer.slice(mins.byteOffset, mins.byteOffset+mins.byteLength));
+              await putBin(cache, ux, maxs.buffer.slice(maxs.byteOffset, maxs.byteOffset+maxs.byteLength));
+            }
+            levelsMeta.push({ stride, items });
+          }
+
+          chMeta.blocks.push({ len: sb.len, levels: levelsMeta });
+          channels[ch].blocks.push(sb); // Use owned for this first run; reads will be fast.
+          written += take; bIdx++;
+        }
+        meta.channels.push(chMeta);
+      }
+      // Store index
+      const idxUrl = makeSwcUrl(clipId, ['index.json']);
+      await cache.put(cacheRequestFor(idxUrl), new Response(JSON.stringify(meta), { headers:{'Content-Type':'application/json'} }));
+    });
+
+    const s=new Sound();
+    s.channels = channels; s.num_channels=nch; s.sample_rate=sampleRate|0; s.clipId=clipId; s.cached_len=-1;
+    return s;
+  }
+}
+
+/* --------------------------- Audio Decode -------------------------------- */
+// Returns Int16Array[] by channel and sampleRate.
+async function decodeToPcm(urlOrArrayBuffer){
+  const ctx = new (window.AudioContext||window.webkitAudioContext)({ sampleRate:44100 });
+  const ab = (urlOrArrayBuffer instanceof ArrayBuffer) ? urlOrArrayBuffer
+           : await (await fetch(urlOrArrayBuffer, { mode:'cors' })).arrayBuffer();
+  const audioBuf = await ctx.decodeAudioData(ab.slice(0)); // full decode once
+  const nch = Math.min(2, audioBuf.numberOfChannels|0);
+  const len = audioBuf.length|0;
+  const out = Array.from({length:nch}, ()=>new Int16Array(len));
+  for(let ch=0;ch<nch;ch++){
+    const f32 = audioBuf.getChannelData(ch);
+    const i16 = out[ch];
+    for(let i=0;i<len;i++){ let v = Math.max(-1, Math.min(1, f32[i])); i16[i] = (v<0 ? v*32768 : v*32767) | 0; }
+  }
+  try{ ctx.close(); }catch{}
+  return { pcmByChannel: out, sampleRate: audioBuf.sampleRate|0 };
+}
+
+/* --------------------------- Input State --------------------------------- */
+class InputState {
+  constructor(){
+    this.mouse_x=0; this.mouse_y=0; this.last_mouse_x=0; this.last_mouse_y=0;
+    this.mouse_vel_x=0; this.mouse_vel_z_steps=0;
+    this.lmb=false; this.lmb_clicked=false; this.lmb_unclicked=false;
+    this.mmb=false; this.mmb_unclicked=false; this.rmb=false;
+    this.wheel_pan_x=0;
+    this.keys_down=new Set(); this.keys_pressed_this_frame=new Set();
+    this.meta=false;
+  }
+  begin_frame(){
+    this.mouse_vel_x=0; this.mouse_vel_z_steps=0; this.wheel_pan_x=0;
+    this.lmb_clicked=false; this.lmb_unclicked=false; this.mmb_unclicked=false;
+    this.keys_pressed_this_frame.clear();
+  }
+  end_frame(){ this.last_mouse_x=this.mouse_x; this.last_mouse_y=this.mouse_y; }
+}
+
+/* ------------------------------ GPU (WebGL2) ----------------------------- */
+function createProgram(gl, vsSrc, fsSrc){
+  const vs=gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(vs, vsSrc); gl.compileShader(vs);
+  if(!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(vs));
+  const fs=gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(fs, fsSrc); gl.compileShader(fs);
+  if(!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(fs));
+  const p=gl.createProgram(); gl.attachShader(p,vs); gl.attachShader(p,fs); gl.linkProgram(p);
+  if(!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  gl.deleteShader(vs); gl.deleteShader(fs); return p;
+}
+
+const VS_COLS = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 aYMinMax;      // per-instance (yMin, yMax)
+uniform vec2 uViewport;
+uniform float uXOffset;
+uniform vec4  uTint;
+out vec4 vColor;
+void main(){
+  int vid = gl_VertexID % 6;
+  float x0 = uXOffset + float(gl_InstanceID);
+  float x = x0 + float(int(vid==1 || vid==2 || vid==4));
+  float y = ( (vid==0 || vid==1 || vid==3) ? aYMinMax.x : aYMinMax.y );
+  float nx = (x / uViewport.x)*2.0 - 1.0;
+  float ny = 1.0 - (y / uViewport.y)*2.0;
+  gl_Position = vec4(nx, ny, 0.0, 1.0);
+  vColor = uTint;
+}`;
+const FS_COLS = `#version 300 es
+precision highp float;
+in vec4 vColor;
+out vec4 o;
+void main(){ o = vColor; }`;
+
+const VS_RECT = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 aPosPx;
+uniform vec2 uViewport;
+uniform vec4 uTint;
+out vec4 vColor;
+void main(){
+  float nx = (aPosPx.x / uViewport.x)*2.0 - 1.0;
+  float ny = 1.0 - (aPosPx.y / uViewport.y)*2.0;
+  gl_Position = vec4(nx, ny, 0.0, 1.0);
+  vColor = uTint;
+}`;
+const FS_RECT = `#version 300 es
+precision highp float;
+in vec4 vColor;
+out vec4 o;
+void main(){ o = vColor; }`;
+
+const VS_CIRCLE = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 aCenter; // per-instance
+uniform vec2 uViewport;
+uniform float uSpacingPx;
+uniform vec4  uTint;
+out vec2 vDPx;
+void main(){
+  int vid = gl_VertexID % 6;
+  vec2 offs = vec2( (vid==1 || vid==2 || vid==4) ? 1.0 : -1.0,
+                    (vid==2 || vid==4 || vid==5) ? 1.0 : -1.0 );
+  float r = min(0.5 * uSpacingPx, 3.0);
+  float extent = r + 2.0;
+  vec2 p = aCenter + offs * extent;
+  float nx = (p.x / uViewport.x)*2.0 - 1.0;
+  float ny = 1.0 - (p.y / uViewport.y)*2.0;
+  gl_Position = vec4(nx, ny, 0.0, 1.0);
+  vDPx = offs * extent;
+}`;
+const FS_CIRCLE = `#version 300 es
+precision highp float;
+in vec2 vDPx;
+uniform float uSpacingPx;
+uniform vec4  uTint;
+out vec4 o;
+void main(){
+  float r = min(0.5*uSpacingPx, 3.0);
+  float d = length(vDPx);
+  float fw = fwidth(d);
+  float a = 1.0 - smoothstep(r - fw, r + fw, d);
+  if(a < 0.001) discard;
+  o = vec4(uTint.rgb, a * uTint.a);
+}`;
+
+class GLPipelines {
+  constructor(gl, width, height){
+    this.gl=gl; this.width=width; this.height=height;
+
+    // Columns (instanced quads with gl_VertexID pattern)
+    this.pCols = createProgram(gl, VS_COLS, FS_COLS);
+    this.uColsViewport = gl.getUniformLocation(this.pCols,'uViewport');
+    this.uColsXOff     = gl.getUniformLocation(this.pCols,'uXOffset');
+    this.uColsTint     = gl.getUniformLocation(this.pCols,'uTint');
+    // Per-instance buffer: vec2(yMin,yMax)
+    this.colsBuf = gl.createBuffer(); this.colsCapacity=0;
+
+    // Rects
+    this.pRect = createProgram(gl, VS_RECT, FS_RECT);
+    this.uRectViewport = gl.getUniformLocation(this.pRect,'uViewport');
+    this.uRectTint     = gl.getUniformLocation(this.pRect,'uTint');
+    this.rectBuf = gl.createBuffer();
+
+    // Circles (instanced billboard + analytic coverage)
+    this.pCirc = createProgram(gl, VS_CIRCLE, FS_CIRCLE);
+    this.uCircViewport = gl.getUniformLocation(this.pCirc,'uViewport');
+    this.uCircSpacing  = gl.getUniformLocation(this.pCirc,'uSpacingPx');
+    this.uCircTint     = gl.getUniformLocation(this.pCirc,'uTint');
+    this.circBuf = gl.createBuffer(); this.circCapacity=0;
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  resize(w,h){
+    this.width=w; this.height=h; this.gl.viewport(0,0,w,h);
+  }
+  ensureColsCapacity(instances){
+    if(instances <= this.colsCapacity) return;
+    this.colsCapacity = Math.pow(2, Math.ceil(Math.log2(instances)));
+    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.colsBuf);
+    this.gl.bufferData(this.gl.ARRAY_BUFFER, this.colsCapacity * 8 /*bytes per vec2*/, this.gl.DYNAMIC_DRAW);
+  }
+  ensureCircCapacity(instances){
+    if(instances <= this.circCapacity) return;
+    this.circCapacity = Math.pow(2, Math.ceil(Math.log2(instances)));
+    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.circBuf);
+    this.gl.bufferData(this.gl.ARRAY_BUFFER, this.circCapacity * 8, this.gl.DYNAMIC_DRAW);
+  }
+
+  render(channelSpans, rects, dots, dotColor, spacingPx){
+    const gl=this.gl;
+    gl.clearColor(44/255,51/255,59/255,1); gl.clear(gl.COLOR_BUFFER_BIT);
+
+    const vp=[this.width, this.height];
+
+    // Columns
+    gl.useProgram(this.pCols);
+    gl.uniform2f(this.uColsViewport, vp[0], vp[1]);
+    gl.uniform1f(this.uColsXOff, 0.0);
+    gl.uniform4f(this.uColsTint, 52/255,152/255,219/255,1);
+
+    let totalInstances = channelSpans.reduce((a,v)=>a+v.length,0);
+    this.ensureColsCapacity(totalInstances);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.colsBuf);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.vertexAttribDivisor(0, 1);
+    // NOTE: we'll update the attribute pointer's byte offset per channel below.
+
+    // Pack spans per channel back-to-back in buffer and draw per slice
+    let base=0;
+    for(const spans of channelSpans){
+      // 'spans' is a Float32Array [yMin0,yMax0,yMin1,yMax1,...]
+      gl.bufferSubData(gl.ARRAY_BUFFER, base*8, spans);
+      // Point the instanced attribute at the correct slice for this channel:
+      //  - size=2 floats, stride=8 bytes, offset=base*8 bytes
+      const instCount = (spans.length>>1);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, base*8);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, instCount);
+      base += instCount;
+    }
+
+    // Circles (dots)
+    if(dots.length>0){
+      this.ensureCircCapacity(dots.length);
+      gl.useProgram(this.pCirc);
+      gl.uniform2f(this.uCircViewport, vp[0], vp[1]);
+      gl.uniform1f(this.uCircSpacing, spacingPx);
+      gl.uniform4f(this.uCircTint, dotColor[0], dotColor[1], dotColor[2], dotColor[3]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.circBuf);
+      const f32 = new Float32Array(dots.length*2);
+      for(let i=0;i<dots.length;i++){ f32[i*2]=dots[i].cx; f32[i*2+1]=dots[i].cy; }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, f32);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+      gl.vertexAttribDivisor(0, 1);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, dots.length);
+    }
+
+    // Rects
+    if(rects.length>0){
+      gl.useProgram(this.pRect);
+      gl.uniform2f(this.uRectViewport, vp[0], vp[1]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.rectBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+      const verts = new Float32Array(12);
+      for(const r of rects){
+        const p0=r.p0, p1=r.p1, col=r.rgba;
+        verts.set([p0[0],p0[1], p1[0],p0[1], p1[0],p1[1], p0[0],p0[1], p1[0],p1[1], p0[0],p1[1]]);
+        gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+        gl.uniform4f(this.uRectTint, col[0],col[1],col[2],col[3]);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    }
+  }
+}
+
+/* ------------------------------ Widget ----------------------------------- */
+class SoundWidget {
+  constructor(){
+    this.width=20; this.height=20; this.left=0; this.top=0;
+    this.target_hzoom_ratio=-1; this.target_hoffset=0; this.playback_pos=-1;
+    this.selection_start=-1; this.selection_end=-1; this.selecting=false;
+    this.playback_idx=0; this.is_playing=false;
+    this.h_offset=0; this.h_zoom_ratio=-1;
+    this.display_mins=new Int16Array(1); this.display_maxes=new Int16Array(1);
+    this.show_sample_dots=true; this.dots_scratch=[];
+    this.cols_scratch=[]; // Float32Array per-channel reused each frame (yMinPx,yMaxPx)
+    this.sound=null;
+    this.can_sleep_hint=false;
+  }
+  static MIN_SPP = 1.0/4096.0;
+  static DOTS_MIN_SPACING_PX = 0.75;
+
+  is_animating(input){
+    const EPS=0.0008;
+    return input.lmb || input.mmb || input.rmb || this.selecting ||
+      Math.abs(this.h_zoom_ratio - this.target_hzoom_ratio) > EPS ||
+      Math.abs(this.h_offset - this.target_hoffset) > EPS ||
+      Math.abs(input.mouse_vel_x) > EPS ||
+      this.is_playing;
+  }
+  set_rect(x,y,w,h){
+    this.left=x; this.top=y;
+    if(w!==this.width || h!==this.height){
+      this.width=w; this.height=h;
+      this.display_mins=new Int16Array(Math.max(1,this.width));
+      this.display_maxes=new Int16Array(Math.max(1,this.width));
+    }
+  }
+  async openFromUrlOrCache(url){
+    if(!url) throw new Error('No audio URL provided');
+    
+    const clipId = url;
+    const cached = await Sound.tryLoadFromCache(clipId);
+    if(cached){ this.sound=cached; this._resetView(); return; }
+
+    // Decode actual audio
+    const { pcmByChannel, sampleRate } = await decodeToPcm(url);
+    this.sound = await Sound.buildAndStoreCache(clipId, sampleRate, pcmByChannel);
+    this._resetView();
+  }
+  async openSynthetic(){
+    const sr=44100, frames=sr*2|0; // 2 seconds
+    const ch0=new Int16Array(frames), ch1=new Int16Array(frames);
+    for(let i=0;i<frames;i++){
+      const t=i/sr; ch0[i]=Math.round(Math.sin(t*2*Math.PI*440)*0.6*SAMPLE_MAX_V);
+                    ch1[i]=Math.round(Math.sin(t*2*Math.PI*660)*0.6*SAMPLE_MAX_V);
+    }
+    this.sound = await Sound.buildAndStoreCache('demo-synthetic', sr, [ch0,ch1]);
+    this._resetView();
+  }
+  _resetView(){
+    this.h_offset=0; this.target_hoffset=0; this.h_zoom_ratio=-1; this.target_hzoom_ratio=-1;
+    this.playback_pos=-1; this.selection_start=-1; this.selection_end=-1; this.playback_idx=0; this.is_playing=false;
+  }
+  nearly_equal(a,b){ return Math.abs(a-b)<1e-5; }
+  is_mouse_in_bounds(input){ const x=input.mouse_x, y=input.mouse_y; return x>=this.left && x<this.left+this.width && y>=this.top && y<this.top+this.height; }
+  get_sample_index_from_screen_pos(screen_x){
+    if(!this.sound) return 0;
+    let rv = this.h_offset + (screen_x - this.left)*this.h_zoom_ratio + 0.5;
+    rv = Math.max(0, Math.min(this.sound.get_length()-1, rv));
+    return rv|0;
+  }
+  get_screen_pos_from_sample_index(sample_idx){
+    return this.left + ((sample_idx - this.h_offset) / this.h_zoom_ratio);
+  }
+  advance_selection(input){
+    if(this.is_mouse_in_bounds(input) && input.lmb_clicked){
+      this.selection_start=this.get_sample_index_from_screen_pos(input.mouse_x);
+      this.selection_end=-1; this.selecting=true;
+    }
+    if(this.selecting){
+      if(input.lmb){ this.selection_end=this.get_sample_index_from_screen_pos(input.mouse_x); this.can_sleep_hint=false; }
+      else this.selecting=false;
+    }
+  }
+  advance_playback_pos(dt){
+    if(this.playback_idx<0) return;
+    const pix_dist = Math.abs((this.playback_idx - this.playback_pos)/this.h_zoom_ratio);
+    if(this.nearly_equal(pix_dist,0.0)) return;
+    this.can_sleep_hint=false;
+    if(dt>0.1){ this.playback_pos=this.playback_idx; }
+    else{
+      for(let i=0;i<10;i++){
+        const damping = dt*4.0;
+        this.playback_pos = this.playback_idx*damping + this.playback_pos*(1.0-damping);
+      }
+    }
+  }
+
+  advance(input, dt){
+    const total_len = this.sound ? (this.sound.channels[0]?.get_length() ?? 0) : 44100*10;
+    const sample_rate = this.sound?.sample_rate ?? 44100;
+
+    if(this.h_zoom_ratio<0){
+      this.h_zoom_ratio = (total_len) / Math.max(1,this.width);
+      this.target_hzoom_ratio = this.h_zoom_ratio;
+    }
+
+    if(this.is_playing && this.sound){
+      this.playback_idx += Math.floor(sample_rate*dt);
+      if(this.playback_idx >= total_len){ this.playback_idx = total_len-1; this.is_playing=false; }
+    }
+
+    this.advance_selection(input);
+
+    const h_zoom_before = this.h_zoom_ratio;
+
+    // Clamp dt after sleep
+    if(this.can_sleep_hint) dt = Math.min(dt, 0.01);
+    this.can_sleep_hint=true;
+
+    // Zoom via Cmd+wheel steps (OS delivers lines/pixels; we normalized into steps in handlers)
+    const ZOOM_INCREMENT = 1.3;
+    if(input.mouse_vel_z_steps < 0){ for(let i=0;i<(-input.mouse_vel_z_steps);i++) this.target_hzoom_ratio *= ZOOM_INCREMENT; this.can_sleep_hint=false; }
+    if(input.mouse_vel_z_steps > 0){ for(let i=0;i< input.mouse_vel_z_steps    ;i++) this.target_hzoom_ratio /= ZOOM_INCREMENT; this.can_sleep_hint=false; }
+
+    // Trackpad/mouse pan (make it immediate: push both h_offset and target_hoffset)
+    if(Math.abs(input.wheel_pan_x)>0){
+      const dx = input.wheel_pan_x * this.h_zoom_ratio;
+      this.h_offset      -= dx;
+      this.target_hoffset -= dx;
+      this.can_sleep_hint=false;
+    }
+
+    // Middle/right drag pan
+    if(input.mmb || input.rmb){
+      this.h_offset -= input.mouse_vel_x * this.h_zoom_ratio;
+      this.target_hoffset = this.h_offset - input.mouse_vel_x * this.h_zoom_ratio;
+      this.can_sleep_hint=false;
+    }else if(input.mmb_unclicked){
+      this.target_hoffset -= input.mouse_vel_x * this.h_zoom_ratio * 50.0;
+    }
+
+    // LMB click sets playback
+    if(input.lmb_clicked && this.is_mouse_in_bounds(input)){
+      this.playback_idx = this.get_sample_index_from_screen_pos(input.mouse_x);
+      this.playback_pos = this.playback_idx;
+      this.can_sleep_hint=false;
+    }
+
+    // Keys
+    const key = k=>input.keys_down.has(k), keyDown=k=>input.keys_pressed_this_frame.has(k);
+    const key_zoom_increment = 1.0 + 1.3*dt;
+    if(key('ArrowUp')){ this.target_hzoom_ratio /= key_zoom_increment; this.can_sleep_hint=false; }
+    if(key('ArrowDown')){ this.target_hzoom_ratio *= key_zoom_increment; this.can_sleep_hint=false; }
+    if(keyDown('PageUp')){ this.target_hzoom_ratio /= key_zoom_increment*8.0; this.can_sleep_hint=false; }
+    if(keyDown('PageDown')){ this.target_hzoom_ratio *= key_zoom_increment*8.0; this.can_sleep_hint=false; }
+
+    const key_h_scroll_impulse = 1000.0 * this.h_zoom_ratio * dt;
+    if(key('ArrowLeft')){ this.target_hoffset -= key_h_scroll_impulse; this.can_sleep_hint=false; }
+    if(key('ArrowRight')){ this.target_hoffset += key_h_scroll_impulse; this.can_sleep_hint=false; }
+    if(keyDown('Home')){ this.target_hoffset = 0.0; this.can_sleep_hint=false; }
+    if(keyDown('End')){ const samples_on_screen = this.width * this.h_zoom_ratio; this.target_hoffset = total_len - samples_on_screen; this.can_sleep_hint=false; }
+    if(keyDown('Space')){ this.is_playing = !this.is_playing; this.can_sleep_hint=false; }
+    if(keyDown('KeyD')){ this.show_sample_dots = !this.show_sample_dots; this.can_sleep_hint=false; }
+
+    // Clamp zoom target & set physics
+    const max_spp = total_len / Math.max(1,this.width);
+    this.target_hzoom_ratio = Math.max(SoundWidget.MIN_SPP, Math.min(max_spp, this.target_hzoom_ratio));
+
+    const zoom_blend = dt*18.0;
+    this.h_zoom_ratio = (1.0-zoom_blend)*this.h_zoom_ratio + zoom_blend*this.target_hzoom_ratio;
+
+    // Follow target faster while user is actively panning, softer when idle
+    const activelyPanning = (Math.abs(input.wheel_pan_x)>0) || input.mmb || input.rmb;
+    const followHz = activelyPanning ? 40.0 : 10.0; // ~instant while panning, gentle settle otherwise
+    const factor1 = Math.min(followHz * dt, 1.0), factor2 = 1.0 - factor1;
+    this.h_offset = factor2*this.h_offset + factor1*this.target_hoffset;
+
+    // Zoom anchoring correction
+    if(this.h_zoom_ratio > SoundWidget.MIN_SPP*1.05 && h_zoom_before > SoundWidget.MIN_SPP*1.05){
+      const num_visible = this.width * h_zoom_before;
+      let keep_thing = (this.selection_start - this.h_offset) / num_visible;
+      if(keep_thing<0.0 || keep_thing>1.0) keep_thing=0.5;
+      const delta = h_zoom_before / this.h_zoom_ratio;
+      let tmp;
+      if(delta<1.0){ tmp = (delta - 1.0) * num_visible; tmp *= keep_thing / delta; }
+      else{ tmp = -((1.0 - delta) * num_visible); tmp *= keep_thing / delta; }
+      this.target_hoffset += tmp; this.h_offset += tmp;
+    }
+
+    let max_hoff = Math.max(0, total_len - this.width * this.h_zoom_ratio);
+    this.h_offset = Math.max(0, Math.min(max_hoff, this.h_offset));
+    this.target_hoffset = Math.max(0, Math.min(max_hoff, this.target_hoffset));
+    if(this.h_zoom_ratio < SoundWidget.MIN_SPP) this.h_zoom_ratio = SoundWidget.MIN_SPP;
+
+    if(!this.nearly_equal(this.h_zoom_ratio, this.target_hzoom_ratio) ||
+       !this.nearly_equal(this.h_offset, this.target_hoffset)) this.can_sleep_hint=false;
+
+    this.advance_playback_pos(dt);
+  }
+}
+
+/* ------------------------------ App -------------------------------------- */
+(async function main(){
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl2', { antialias:false, premultipliedAlpha:false });
+  if(!gl){ document.body.innerHTML='<b>WebGL2 not available.</b>'; return; }
+
+  const DPR = Math.max(1, Math.min(2, window.devicePixelRatio||1));
+  function resize(){
+    const w = Math.min(2048, Math.floor(canvas.clientWidth * DPR));
+    const h = Math.min(2048, Math.floor(canvas.clientHeight* DPR));
+    if(canvas.width!==w || canvas.height!==h){ canvas.width=w; canvas.height=h; gp.resize(w,h); widget.set_rect(0,0,w,h); }
+  }
+  canvas.style.width='100%'; canvas.style.height='100%';
+
+  const gp = new GLPipelines(gl, 2, 2);
+  const widget = new SoundWidget();
+  resize();
+
+  // Input wiring
+  const input = new InputState();
+  canvas.addEventListener('mousemove', (e)=>{ const r=canvas.getBoundingClientRect(); input.mouse_x=Math.round((e.clientX-r.left)*DPR); input.mouse_y=Math.round((e.clientY-r.top)*DPR); input.mouse_vel_x = input.mouse_x - input.last_mouse_x; });
+  canvas.addEventListener('mousedown', (e)=>{ if(e.button===0){ if(!input.lmb) input.lmb_clicked=true; input.lmb=true; } if(e.button===1){ input.mmb=true; } if(e.button===2){ input.rmb=true; } e.preventDefault(); });
+  canvas.addEventListener('mouseup',   (e)=>{ if(e.button===0){ if(input.lmb) input.lmb_unclicked=true; input.lmb=false; } if(e.button===1){ if(input.mmb) input.mmb_unclicked=true; input.mmb=false; } if(e.button===2){ input.rmb=false; } });
+  canvas.addEventListener('contextmenu', e=>e.preventDefault());
+  window.addEventListener('keydown', (e)=>{ input.keys_down.add(e.code); input.keys_pressed_this_frame.add(e.code); if(e.code==='Escape'){ window.close?.(); } });
+  window.addEventListener('keyup',   (e)=>{ input.keys_down.delete(e.code); });
+  window.addEventListener('wheel', (e)=>{
+    // Cmd (metaKey) + vertical -> zoom; else pan horizontally combining both axes
+    if(e.metaKey){
+      if(e.deltaY<0) input.mouse_vel_z_steps += 1;
+      else if(e.deltaY>0) input.mouse_vel_z_steps -= 1;
+    }else{
+      input.wheel_pan_x += (e.deltaX + e.deltaY) * (e.deltaMode===1 ? 40 : 1);
+    }
+    e.preventDefault();
+    // Immediate redraw feel
+    requestAnimationFrame(tick);
+  }, { passive:false });
+  window.addEventListener('resize', ()=>{ resize(); requestAnimationFrame(tick); });
+
+  // Load sound (cache-backed)
+  // Require ?src=<url> to pick an audio file from the address bar.
+  const params = new URLSearchParams(location.search);
+  const src = params.get('src');
+  if(!src) {
+    document.body.innerHTML = '<div style="color:white;padding:20px;font-family:system-ui">Please provide an audio URL via ?src=&lt;url&gt;</div>';
+    return;
+  }
+  
+  try{
+    await widget.openFromUrlOrCache(src);
+  }catch(err){
+    document.body.innerHTML = `<div style="color:white;padding:20px;font-family:system-ui">Failed to load audio: ${err.message}</div>`;
+    return;
+  }
+
+  let last = performance.now();
+  async function tick(){
+    const now=performance.now(); 
+    let dt=(now-last)/1000; 
+    last=now; 
+    if(dt>0.05) dt=0.05;
+    widget.advance(input, dt);
+
+    // Build per-channel columns + overlays
+    const channelSpans=[], rects=[];
+    if(widget.sound){
+      const sref=widget.sound, num_channels=Math.max(1, sref.num_channels|0);
+      const height=Math.max(1, widget.height), width=Math.max(1, widget.width);
+      const v_zoom_ratio = height / (65536.0 * num_channels);
+      // Prefetch once per channel for the whole visible window
+      for(let chan_idx=0; chan_idx<sref.num_channels; chan_idx++){
+        const ch = sref.channels[chan_idx];
+        await ch.prefetch_for_display(widget.h_offset, width, widget.h_zoom_ratio);
+      }
+
+      for(let chan_idx=0; chan_idx<sref.num_channels; chan_idx++){
+        const ch = sref.channels[chan_idx];
+        if(widget.display_mins.length!==width){ widget.display_mins=new Int16Array(width); widget.display_maxes=new Int16Array(width); }
+        ch.calc_display_data(widget.h_offset, widget.display_mins, widget.display_maxes, width, widget.h_zoom_ratio);
+        const channel_height = (widget.height/num_channels)|0;
+        const y_mid = widget.top + channel_height*chan_idx + (channel_height>>1);
+        // fill a reusable Float32Array instead of allocating width objects
+        let cols = widget.cols_scratch[chan_idx];
+        if(!cols || cols.length!==width*2) { cols = widget.cols_scratch[chan_idx] = new Float32Array(width*2); }
+        for(let x=0;x<width;x++){
+          const maxv = widget.display_maxes[x], minv=widget.display_mins[x];
+          const y0 = y_mid - maxv * v_zoom_ratio;
+          const y1 = y_mid - minv * v_zoom_ratio;
+          const y_min = Math.max(0, Math.min(y0,y1));
+          const y_max = Math.min(widget.height, Math.max(y0,y1));
+          const i2 = x<<1;
+          cols[i2] = y_min;
+          cols[i2+1] = y_max;
+        }
+        channelSpans.push(cols);
+        // midlines
+        const ml = y_mid|0;
+        rects.push({ p0:[0, ml], p1:[widget.width, ml+1], rgba:[1,1,1, 60/255] });
+        const ml2 = Math.floor(y_mid + (32767 * v_zoom_ratio));
+        rects.push({ p0:[0, ml2], p1:[widget.width, ml2+1], rgba:[1,1,1, 60/255] });
+      }
+
+      // selection overlay / marker
+      const selCol=[255/255,40/255,59/255, 63/255];
+      if(widget.selection_start>=0){
+        if(widget.selection_end>=0){
+          let s=widget.selection_start, e=widget.selection_end; if(e<s){ const t=s; s=e; e=t; }
+          const x1=widget.get_screen_pos_from_sample_index(s), x2=widget.get_screen_pos_from_sample_index(e)+1.0;
+          rects.push({ p0:[x1, widget.top], p1:[x2, widget.top+widget.height], rgba:selCol });
+        }else{
+          const x=widget.get_screen_pos_from_sample_index(widget.selection_start);
+          const xf = x - Math.floor(x);
+          const a1 = Math.pow(1.0-xf, 0.75) * (90/255);
+          const a2 = Math.pow(xf, 0.75) * (90/255);
+          rects.push({ p0:[Math.floor(x),0], p1:[Math.floor(x)+1, widget.height], rgba:[selCol[0],selCol[1],selCol[2],a1] });
+          rects.push({ p0:[Math.ceil(x),0],  p1:[Math.ceil(x)+1,  widget.height], rgba:[selCol[0],selCol[1],selCol[2],a2] });
+        }
+      }
+      if(widget.playback_idx>0){
+        const x=widget.get_screen_pos_from_sample_index(Math.round(widget.playback_pos));
+        const xf=x - Math.floor(x);
+        const a1=Math.pow(1.0-xf,0.75)*(90/255), a2=Math.pow(xf,0.75)*(90/255);
+        rects.push({ p0:[Math.floor(x),0], p1:[Math.floor(x)+1, widget.height], rgba:[1,1,1,a1] });
+        rects.push({ p0:[Math.ceil(x),0],  p1:[Math.ceil(x)+1,  widget.height], rgba:[1,1,1,a2] });
+      }
+    }
+
+    // Dots
+    widget.dots_scratch.length=0;
+    let sample_spacing_px=1.0;
+    if(widget.sound){
+      const sref=widget.sound;
+      const sample_dx_px = 1.0 / widget.h_zoom_ratio;
+      if(widget.show_sample_dots && sample_dx_px >= SoundWidget.DOTS_MIN_SPACING_PX){
+        const total_len = sref.channels[0]?.get_length() ?? 0;
+        if(total_len>0){
+          const s0 = Math.max(0, Math.floor(widget.h_offset));
+          const s1 = Math.min(total_len, Math.ceil(widget.h_offset + widget.width*widget.h_zoom_ratio)+1);
+          sample_spacing_px = sample_dx_px;
+          const num_channels = Math.max(1, sref.num_channels|0);
+          const height=widget.height;
+          const v_zoom_ratio = height / (65536.0 * num_channels);
+          const channel_height = (height/num_channels)|0;
+
+          for(let chan_idx=0; chan_idx<sref.num_channels; chan_idx++){
+            const ch = sref.channels[chan_idx];
+            let remaining = s1-s0, pos=ch.get_sound_pos_from_sample_idx(s0|0), abs=s0|0;
+            const y_mid = widget.top + channel_height*chan_idx + (channel_height>>1);
+            // Prefetch window pages, then sync get
+            // (We load PCM range per block below as we walk.)
+            while(remaining>0 && pos.block_idx<ch.blocks.length){
+              const block = ch.blocks[pos.block_idx];
+              const avail = Math.max(0, block.len - pos.sample_idx);
+              const take = Math.min(remaining, avail);
+              block.samples.prefetchRange(pos.sample_idx, take); // fire-and-forget for smoother pan
+              for(let j=0;j<take;j++){
+                const s=abs+j;
+                const x = widget.left + ((s - widget.h_offset) / widget.h_zoom_ratio);
+                if(x<-4 || x>widget.left+widget.width+4) continue;
+                const v = block.samples.getSync(pos.sample_idx+j);
+                const y = y_mid - v * v_zoom_ratio;
+                widget.dots_scratch.push({ cx:x, cy:y });
+              }
+              remaining -= take; abs += take;
+              if(!ch.increment_sound_pos(pos, take)) break;
+            }
+          }
+        }
+      }
+    }
+
+    const dotColor=[52/255,152/255,219/255,1];
+    gp.render(channelSpans, rects, widget.dots_scratch, dotColor, sample_spacing_px);
+
+    input.end_frame(); input.begin_frame();
+    if(widget.is_animating(input)) requestAnimationFrame(tick);
+  }
+
+  // Start loop
+  input.begin_frame();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
