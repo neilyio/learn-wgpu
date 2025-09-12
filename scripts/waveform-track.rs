@@ -113,6 +113,7 @@ impl PageProvider for MmapPageProvider {
 struct PagedCacheState {
     pages: HashMap<usize, Vec<i16>>,
     lru: VecDeque<usize>,
+    last_page: Option<usize>,
 }
 
 struct PagedI16 {
@@ -132,17 +133,18 @@ impl PagedI16 {
             state: std::cell::RefCell::new(PagedCacheState {
                 pages: HashMap::new(),
                 lru: VecDeque::new(),
+                last_page: None,
             }),
         }
     }
     fn page_of(&self, idx: usize) -> usize { idx / self.page_samples }
     fn ensure_page(&self, p: usize) {
         let mut st = self.state.borrow_mut();
-        if st.pages.contains_key(&p) { // touch LRU
-            if let Some(pos) = st.lru.iter().position(|&x| x == p) {
-                st.lru.remove(pos);
-            }
-            st.lru.push_back(p);
+        // Fast path: same as last page
+        if st.last_page == Some(p) { return; }
+        // Hit: keep LRU order (sequential scans don't need reshuffle)
+        if st.pages.contains_key(&p) {
+            st.last_page = Some(p);
             return;
         }
         // eviction
@@ -154,6 +156,7 @@ impl PagedI16 {
         let data = self.provider.read_page(p, self.page_samples);
         st.pages.insert(p, data);
         st.lru.push_back(p);
+        st.last_page = Some(p);
     }
     fn get(&self, idx: usize) -> i16 {
         if idx >= self.len { return 0; }
@@ -319,6 +322,7 @@ impl SampleBlock {
 #[derive(Clone)]
 struct SoundChannel {
     blocks: Vec<SampleBlock>,
+    total_len: usize, // cached per-channel length in samples
 }
 
 /// Incremental scanner for monotonically increasing absolute sample indices.
@@ -365,9 +369,7 @@ impl SoundChannel {
         }
         Some(block)
     }
-    fn get_length(&self) -> usize {
-        self.blocks.iter().map(|b| b.len).sum()
-    }
+    fn get_length(&self) -> usize { self.total_len }
 
     #[inline]
     fn scan_init(&self, start_abs: usize) -> AbsScan {
@@ -859,7 +861,7 @@ impl Sound {
         sound.num_channels = channels;
         sound.sample_rate = spec.sample_rate;
         sound.filename = path.to_string();
-        sound.channels = (0..channels).map(|_| SoundChannel { blocks: vec![] }).collect();
+        sound.channels = (0..channels).map(|_| SoundChannel { blocks: vec![], total_len: 0 }).collect();
         sound.try_map_existing_cache(&cache_path)?;
         sound.debug_assert_no_owned();
         Ok(sound)
@@ -904,7 +906,7 @@ impl Sound {
         sound.num_channels = out_channels;
         sound.sample_rate = sample_rate;
         sound.filename = "mp3_audio".to_string();
-        sound.channels = (0..out_channels).map(|_| SoundChannel { blocks: vec![] }).collect();
+        sound.channels = (0..out_channels).map(|_| SoundChannel { blocks: vec![], total_len: 0 }).collect();
         sound.try_map_existing_cache(&cache_path)?;
         sound.debug_assert_no_owned();
         Ok(sound)
@@ -1010,7 +1012,11 @@ impl Sound {
                     luts,
                 });
             }
-            self.channels[ch].blocks = mapped_blocks;
+            let total_len: usize = mapped_blocks.iter().map(|b| b.len).sum();
+            self.channels[ch] = SoundChannel {
+                blocks: mapped_blocks,
+                total_len,
+            };
         }
         Ok(())
     }
@@ -1208,6 +1214,7 @@ struct SoundWidget {
     // Dots layer (optional)
     show_sample_dots: bool,
     dots_scratch: Vec<CircleInstance>,
+    lines_scratch: Vec<LineInstance>,
 
     // Data
     sound: Option<Sound>,
@@ -1253,6 +1260,7 @@ impl SoundWidget {
             display_maxes: vec![],
             show_sample_dots: true,     // optional layer: on by default; press 'D' to toggle
             dots_scratch: Vec::with_capacity(4096),
+            lines_scratch: Vec::with_capacity(4096),
             sound: None,
             can_sleep_hint: false,
         }
@@ -1304,8 +1312,8 @@ impl SoundWidget {
         sound.num_channels = 2;
         sound.sample_rate = sr;
         sound.channels = vec![
-            SoundChannel { blocks: vec![] },
-            SoundChannel { blocks: vec![] },
+            SoundChannel { blocks: vec![], total_len: 0 },
+            SoundChannel { blocks: vec![], total_len: 0 },
         ];
         for ch in 0..2 {
             let mut written = 0usize;
@@ -1324,6 +1332,7 @@ impl SoundWidget {
                 sound.channels[ch].blocks.push(b);
                 written += i;
             }
+            sound.channels[ch].total_len = written;
         }
         self.sound = Some(sound);
         self.h_offset = 0.0;
@@ -1845,7 +1854,8 @@ struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     // pipelines
-    cols_pipeline: wgpu::RenderPipeline,
+    cols_pipeline: wgpu::RenderPipeline,          // blended
+    cols_pipeline_opaque: wgpu::RenderPipeline,   // no blend (alpha==1)
     rect_pipeline: wgpu::RenderPipeline,
     circle_pipeline: wgpu::RenderPipeline,
     // resources for columns
@@ -1983,6 +1993,43 @@ impl Gpu {
             multiview: None,
             cache: None,
         });
+
+        // Opaque variant (no blending) for columns
+        let cols_pipeline_opaque = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("columns pipeline (opaque)"),
+            layout: Some(&cols_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &cols_shader,
+                entry_point: Some("vs_cols"),
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<ColSpan>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 0, shader_location: 0 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4, shader_location: 1 },
+                        ],
+                    }
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &cols_shader,
+                entry_point: Some("fs_cols"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None, // opaque
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let cols_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cols uniform"),
             size: std::mem::size_of::<ColUniform>() as u64,
@@ -2247,6 +2294,7 @@ impl Gpu {
             queue,
             config,
             cols_pipeline,
+            cols_pipeline_opaque,
             rect_pipeline,
             circle_pipeline,
             cols_uniform,
@@ -2365,35 +2413,39 @@ impl Gpu {
         let vp = [self.size.width as f32, self.size.height as f32];
 
         // --- Waveform columns
-        rpass.set_pipeline(&self.cols_pipeline);
-
-        // Ensure capacity for ALL spans across channels
         let total_instances: u32 = channel_spans.iter().map(|v| v.len() as u32).sum();
         self.ensure_cols_capacity(total_instances);
 
+        // Upload once (merged)
+        let mut merged: Vec<ColSpan> = Vec::with_capacity(total_instances as usize);
+        for spans in channel_spans.iter() { merged.extend_from_slice(spans); }
+        self.queue.write_buffer(&self.cols_vbuf, 0, bytemuck::cast_slice(&merged));
+
+        // Pick pipeline
+        let use_blend = columns_alpha < 0.9999;
+        if use_blend { rpass.set_pipeline(&self.cols_pipeline); }
+        else         { rpass.set_pipeline(&self.cols_pipeline_opaque); }
+
+        let tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, columns_alpha];
+        rpass.set_bind_group(0, &self.cols_bind, &[]);
+
+        // Draw each channel with its own VB slice; instance range starts at 0
         let stride_bytes = std::mem::size_of::<ColSpan>() as u64;
-        let mut base_item: u64 = 0;
-
+        let mut base_items: u64 = 0;
         for spans in channel_spans.iter() {
-            let count = spans.len() as u64;
-            let byte_off = base_item * stride_bytes;
-            let byte_len = count * stride_bytes;
+            let count = spans.len() as u32;
+            if count == 0 { continue; }
 
-            // write this channel's spans into its own region
-            self.queue.write_buffer(&self.cols_vbuf, byte_off, bytemuck::cast_slice(spans));
-
-            // bind the slice corresponding to this channel
+            let byte_off = base_items * stride_bytes;
+            let byte_len = (count as u64) * stride_bytes;
             rpass.set_vertex_buffer(0, self.cols_vbuf.slice(byte_off..byte_off + byte_len));
 
-            let tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, columns_alpha];
-            // Center each 1px column on pixel centers to avoid half-open fill bias.
+            // Center columns on pixel centers; no base offset needed
             let cu = ColUniform { viewport: vp, x_offset: 0.5, _pad: 0.0, tint };
             self.queue.write_buffer(&self.cols_uniform, 0, bytemuck::bytes_of(&cu));
-            rpass.set_bind_group(0, &self.cols_bind, &[]);
 
-            rpass.draw(0..6, 0..(count as u32));
-
-            base_item += count;
+            rpass.draw(0..6, 0..count);
+            base_items += count as u64;
         }
 
         // --- Smooth curve (polyline) overlay
@@ -2675,7 +2727,8 @@ impl ApplicationHandler for App {
                 self.widget.dots_scratch.clear();
                 let dots = &mut self.widget.dots_scratch;
                 let mut sample_spacing = 1.0f32; // passed to the shader
-                let mut line_segments: Vec<LineInstance> = Vec::with_capacity(2048);
+                self.widget.lines_scratch.clear();
+                let line_segments = &mut self.widget.lines_scratch;
 
                 if let Some(sref) = self.widget.sound.as_ref() {
                     let sample_dx_px = (1.0 / self.widget.h_zoom_ratio) as f32; // px between adjacent samples
