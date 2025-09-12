@@ -20,9 +20,8 @@
    - Data model mirrors the original C++: SampleBlock with LUTs, SoundChannel, Sound.
    - Rendering path (GPU-first, WebGL2-safe): upload per-pixel vertical spans (yMinPx,yMaxPx)
      as a per-instance **vertex buffer** (not a storage buffer) and draw instanced quads.
-     Overlays (selection, midlines, marker) are tiny rect draws.
-   - Interaction & physics: target zoom/offset with damping, selection,
-     playback marker smoothing ("m_playbackPos"), and zoom anchoring correction.
+     Overlays: only channel midlines remain (selection/marker removed).
+   - Interaction & physics: target zoom/offset with damping and zoom anchoring correction.
 
    Run:
      $ rust-script sound_widget.rs [optional_path_to_wav]
@@ -54,11 +53,21 @@ use winit::{
 };
 
 /// --------------------------- Utility --------------------------------------
-#[inline]
-fn srgb_u8_to_f32(c: u8) -> f32 { (c as f32) / 255.0 }
-#[inline]
-fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> [f32;4] {
-    [srgb_u8_to_f32(r), srgb_u8_to_f32(g), srgb_u8_to_f32(b), srgb_u8_to_f32(a)]
+
+/// --------------------------- Display Styles --------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayStyle { Split, Mono }
+
+const WAVE_PRIMARY: [f32;4] = [52.0/255.0, 152.0/255.0, 219.0/255.0, 1.0];
+#[inline] fn mix4(a: [f32;4], b: [f32;4], t: f32) -> [f32;4] {
+    [ a[0] + (b[0]-a[0])*t,
+      a[1] + (b[1]-a[1])*t,
+      a[2] + (b[2]-a[2])*t,
+      a[3] + (b[3]-a[3])*t ]
+}
+#[inline] fn lighten_rgba(base: [f32;4], amt: f32) -> [f32;4] {
+    let white = [1.0,1.0,1.0, base[3]];
+    mix4(base, white, amt.clamp(0.0, 1.0))
 }
 
 /// --------------------------- Audio Data Model -----------------------------
@@ -319,6 +328,259 @@ impl SampleBlock {
     }
 }
 
+/// --------------------- Shared "Lane" abstraction ---------------------
+/// A Lane is something that looks like a single channel to the renderer.
+/// - Channel(&SoundChannel)  → real channel
+/// - MonoMix(&[SoundChannel])→ virtual lane that merges all channels
+enum Lane<'a> {
+    Channel(&'a SoundChannel),
+    MonoMix(&'a [SoundChannel]),
+}
+
+impl<'a> Lane<'a> {
+    /// Fill `accum_mins/accum_maxes` with the per-pixel min/max for this lane.
+    /// For Channel: just copy results from `tmp_*`.
+    /// For MonoMix: combine min/max across all channels using the same Split path.
+    fn fill_pixel_extents(
+        &self,
+        start_sample_idx_f: f64,
+        width: usize,
+        samples_per_pixel: f64,
+        tmp_mins: &mut [i16],
+        tmp_maxes: &mut [i16],
+        accum_mins: &mut Vec<i16>,
+        accum_maxes: &mut Vec<i16>,
+    ) {
+        // Ensure correct size, then hard reset every element so no stale values remain
+        if accum_mins.len() != width { accum_mins.resize(width, i16::MAX); }
+        if accum_maxes.len() != width { accum_maxes.resize(width, i16::MIN); }
+        for v in accum_mins.iter_mut() { *v = i16::MAX; }
+        for v in accum_maxes.iter_mut() { *v = i16::MIN; }
+
+        match self {
+            Lane::Channel(ch) => {
+                ch.calc_display_data(
+                    start_sample_idx_f,
+                    tmp_mins,
+                    tmp_maxes,
+                    width,
+                    samples_per_pixel,
+                );
+                for x in 0..width {
+                    accum_mins[x] = tmp_mins[x];
+                    accum_maxes[x] = tmp_maxes[x];
+                }
+            }
+            Lane::MonoMix(chs) => {
+                let n = chs.len().max(1) as i32;
+                // Accumulate per-pixel mins/maxes across channels, then average.
+                let mut sum_mins: Vec<i32> = vec![0; width];
+                let mut sum_maxes: Vec<i32> = vec![0; width];
+                for ch in chs.iter() {
+                    ch.calc_display_data(
+                        start_sample_idx_f,
+                        tmp_mins,
+                        tmp_maxes,
+                        width,
+                        samples_per_pixel,
+                    );
+                    for x in 0..width {
+                        sum_mins[x]  += tmp_mins[x]  as i32;
+                        sum_maxes[x] += tmp_maxes[x] as i32;
+                    }
+                }
+                for x in 0..width {
+                    let mn = (sum_mins[x]  / n) as i16;
+                    let mx = (sum_maxes[x] / n) as i16;
+                    accum_mins[x]  = mn.min(mx); // guard against rounding inversion
+                    accum_maxes[x] = mx.max(mn);
+                }
+            }
+        }
+    }
+
+    /// Evaluate the lane's value at a *fractional* absolute index using linear interpolation.
+    fn eval_fractional(&self, sfrac: f64) -> f64 {
+        let i = sfrac.floor().max(0.0) as usize;
+        let t = sfrac - (i as f64);
+        match self {
+            Lane::Channel(ch) => {
+                let mut sc = ch.scan_init(i);
+                ch.scan_advance_to(&mut sc, i);
+                let v0 = ch.scan_sample_at(&sc) as f64;
+                let v1 = ch.scan_peek_next(&sc) as f64;
+                (1.0 - t) * v0 + t * v1
+            }
+            Lane::MonoMix(chs) => {
+                let mut sum = 0.0f64;
+                for ch in chs.iter() {
+                    let mut sc = ch.scan_init(i);
+                    ch.scan_advance_to(&mut sc, i);
+                    let v0 = ch.scan_sample_at(&sc) as f64;
+                    let v1 = ch.scan_peek_next(&sc) as f64;
+                    sum += (1.0 - t) * v0 + t * v1;
+                }
+                sum / (chs.len().max(1) as f64)
+            }
+        }
+    }
+
+    /// Iterate samples for dots/curve. Channel: raw samples; MonoMix: average per-sample.
+    fn iter_samples<'b>(&'b self, s0: usize, s1: usize) -> Box<dyn Iterator<Item = (usize, i16)> + 'b> {
+        struct ChannelIter<'a> { ch: &'a SoundChannel, pos: SoundPos, abs: usize, end: usize }
+        impl<'a> Iterator for ChannelIter<'a> {
+            type Item = (usize, i16);
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.abs >= self.end || self.pos.block_idx >= self.ch.blocks.len() { return None; }
+                let block = &self.ch.blocks[self.pos.block_idx];
+                if self.pos.sample_idx >= block.len {
+                    if self.ch.increment_sound_pos(&mut self.pos, 1).is_none() { return None; }
+                }
+                let v = self.ch.scan_sample_at(&AbsScan { pos: self.pos, abs: self.abs });
+                let out = (self.abs, v);
+                self.abs += 1;
+                if self.ch.increment_sound_pos(&mut self.pos, 1).is_none() && self.abs < self.end {
+                    // still allow final yielded value; next call stops
+                }
+                Some(out)
+            }
+        }
+
+        struct MonoIter<'a> {
+            chs: &'a [SoundChannel],
+            scans: Vec<AbsScan>,
+            abs: usize,
+            end: usize,
+        }
+        impl<'a> Iterator for MonoIter<'a> {
+            type Item = (usize, i16);
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.abs >= self.end { return None; }
+                let mut sum = 0i32;
+                for (ci, ch) in self.chs.iter().enumerate() {
+                    sum += ch.scan_sample_at(&self.scans[ci]) as i32;
+                }
+                let avg = (sum as f64) / (self.chs.len().max(1) as f64);
+                let out = (self.abs, avg.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+                // advance all scans
+                for (ci, ch) in self.chs.iter().enumerate() {
+                    let nxt = self.scans[ci].abs + 1;
+                    ch.scan_advance_to(&mut self.scans[ci], nxt);
+                }
+                self.abs += 1;
+                Some(out)
+            }
+        }
+
+        match self {
+            Lane::Channel(ch) => {
+                let pos = ch.get_sound_pos_from_sample_idx(s0 as i64);
+                Box::new(ChannelIter { ch, pos, abs: s0, end: s1 })
+            }
+            Lane::MonoMix(chs) => {
+                let scans: Vec<AbsScan> = chs.iter().map(|c| c.scan_init(s0)).collect();
+                Box::new(MonoIter { chs, scans, abs: s0, end: s1 })
+            }
+        }
+    }
+}
+
+/// --------------------- Shared rendering helpers -----------------------
+fn spans_from_extents(
+    y_mid: f64,
+    v_zoom_ratio: f64,
+    width: usize,
+    height_px: i32,
+    mins: &[i16],
+    maxes: &[i16],
+) -> Vec<ColSpan> {
+    let mut spans = vec![ColSpan::default(); width];
+    for x in 0..width {
+        let maxv = maxes[x] as f64;
+        let minv = mins[x] as f64;
+        let y0 = y_mid - maxv * v_zoom_ratio;
+        let y1 = y_mid - minv * v_zoom_ratio;
+        spans[x] = ColSpan {
+            y_min: y0.min(y1).max(0.0) as f32,
+            y_max: y0.max(y1).min(height_px as f64) as f32,
+        };
+    }
+    spans
+}
+
+/// Build sample dots + Catmull–Rom curve for a lane (shared logic).
+fn build_lane_dots_and_curve<'a>(
+    lane: &Lane<'a>,
+    left_px: i32,
+    width_px: i32,
+    h_offset: f64,
+    h_zoom_ratio: f64,
+    s0: usize,
+    s1: usize,
+    y_mid: f64,
+    v_zoom_ratio: f64,
+    sample_dx_px: f32,
+    dots: &mut Vec<CircleInstance>,
+    out_lines: &mut Vec<LineInstance>,
+) {
+    // 1) Collect points + dots
+    let x_min = left_px as f64 - 4.0;
+    let x_max = (left_px + width_px + 4) as f64;
+    let mut pts: Vec<[f32;2]> = Vec::with_capacity((s1 - s0).min(8192));
+
+    for (s, v) in lane.iter_samples(s0, s1) {
+        let x = left_px as f64 + ((s as f64 - h_offset) / h_zoom_ratio);
+        if x < x_min || x > x_max { continue; }
+        let y = y_mid - (v as f64) * v_zoom_ratio;
+        dots.push(CircleInstance { cx: x as f32, cy: y as f32 });
+        pts.push([x as f32, y as f32]);
+    }
+
+    // 2) Evaluate exact edge endpoints at screen L/R using the lane's fractional eval
+    if sample_dx_px >= 1.0 && pts.len() >= 2 {
+        let s_left  = h_offset;
+        let s_right = h_offset + (width_px as f64) * h_zoom_ratio;
+        let x_left  = left_px as f32;
+        let x_right = (left_px + width_px) as f32;
+
+        let y_left  = y_mid - lane.eval_fractional(s_left)  * v_zoom_ratio;
+        let y_right = y_mid - lane.eval_fractional(s_right) * v_zoom_ratio;
+
+        pts.insert(0, [x_left,  y_left  as f32]);
+        pts.push(         [x_right, y_right as f32]);
+
+        // 3) Catmull–Rom with uniform parameterization (matches split feel)
+        if pts.len() >= 4 {
+            let seg_px = 6.0_f32;
+            let steps_per_edge = ((sample_dx_px / seg_px).ceil() as i32).max(1);
+            let mut prev = pts[0];
+            for i in 0..(pts.len() - 1) {
+                let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+                let p1 = pts[i];
+                let p2 = pts[i + 1];
+                let p3 = if i + 2 < pts.len() { pts[i + 2] } else { pts[i + 1] };
+                for s in 1..=steps_per_edge {
+                    let t  = (s as f32) / (steps_per_edge as f32);
+                    let t2 = t * t;
+                    let t3 = t2 * t;
+                    let x = 0.5 * (2.0*p1[0] + (-p0[0] + p2[0]) * t
+                        + (2.0*p0[0] - 5.0*p1[0] + 4.0*p2[0] - p3[0]) * t2
+                        + (-p0[0] + 3.0*p1[0] - 3.0*p2[0] + p3[0]) * t3);
+                    let y = 0.5 * (2.0*p1[1] + (-p0[1] + p2[1]) * t
+                        + (2.0*p0[1] - 5.0*p1[1] + 4.0*p2[1] - p3[1]) * t2
+                        + (-p0[1] + 3.0*p1[1] - 3.0*p2[1] + p3[1]) * t3);
+                    out_lines.push(LineInstance { x0: prev[0], y0: prev[1], x1: x, y1: y });
+                    prev = [x, y];
+                }
+            }
+        } else {
+            for i in 0..(pts.len().saturating_sub(1)) {
+                out_lines.push(LineInstance { x0: pts[i][0], y0: pts[i][1], x1: pts[i+1][0], y1: pts[i+1][1] });
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SoundChannel {
     blocks: Vec<SampleBlock>,
@@ -560,28 +822,24 @@ impl SoundChannel {
         // Lock the center of each pixel's sample window to a grid that moves only
         // when the view crosses a *physical* pixel boundary. Identical in spirit
         // to Mixxx's xVisualFrame/maxSamplingRange rounding.
-        let total = self.get_length().saturating_sub(1);
-        if total == 0 { mins.fill(0); maxes.fill(0); return; }
+        let len = self.get_length();           // total sample count
+        if len == 0 { mins.fill(0); maxes.fill(0); return; }
 
-        let spp = samples_per_pixel.max(1.0 / 4096.0); // avoid 0
+        let spp = samples_per_pixel.max(1.0 / 4096.0);
         let half = 0.5 * spp;
-        // Seed the first pixel's center on the spp grid.
         let first_center = (start_sample_idx_f / spp).round() * spp;
 
-        // We'll walk a scanner forward monotonically; per-pixel we advance it to
-        // the rounded window start and then gather using the LUT pyramid.
-        let start0 = ((first_center - half).round()).clamp(0.0, total as f64) as usize;
+        let clamp_i0 = |v: f64| v.clamp(0.0, (len - 1) as f64) as usize;
+        let clamp_i1 = |v: f64| v.clamp(1.0,  len as f64) as usize; // allow exclusive end == len
+
+        let start0 = clamp_i0(first_center - half);
         let mut scan = self.scan_init(start0);
 
         for x in 0..width_in_pixels {
             let center = first_center + (x as f64) * spp;
-            let s0 = (center - half).round();
-            let s1 = (center + half).round();
-
-            // Integer, clamped window [i0, i1)
-            let i0 = s0.clamp(0.0, total as f64) as usize;
-            let mut i1 = s1.clamp(0.0, total as f64) as usize;
-            if i1 <= i0 { i1 = (i0 + 1).min(total); }
+            let i0 = clamp_i0((center - half).round());
+            let mut i1 = clamp_i1((center + half).round());
+            if i1 <= i0 { i1 = (i0 + 1).min(len); } // guarantees at least 1 sample
 
             // Advance scanner to window start and gather min/max across the window.
             self.scan_advance_to(&mut scan, i0);
@@ -615,7 +873,6 @@ struct Sound {
     channels: Vec<SoundChannel>,
     num_channels: usize,
     sample_rate: u32,
-    cached_len: i64, // length in samples per-channel
     filename: String,
 }
 
@@ -816,18 +1073,8 @@ impl Sound {
             channels: vec![],
             num_channels: 0,
             sample_rate: 44100,
-            cached_len: -1,
             filename: String::new(),
         }
-    }
-    fn get_length(&mut self) -> i64 {
-        if self.num_channels == 0 {
-            return 0;
-        }
-        if self.cached_len < 0 {
-            self.cached_len = self.channels[0].get_length() as i64;
-        }
-        self.cached_len
     }
 
     /// Load 16-bit PCM mono/stereo WAV **streaming** into .swcache (no in-RAM SampleBlocks).
@@ -1195,15 +1442,6 @@ struct SoundWidget {
     // State
     target_hzoom_ratio: f64,
     target_hoffset: f64,
-    playback_pos: f64,
-
-    selection_start: i64,
-    selection_end: i64,
-    selecting: bool,
-
-    // Playback
-    playback_idx: i64,
-    is_playing: bool,
 
     h_offset: f64,
     h_zoom_ratio: f64,
@@ -1221,6 +1459,8 @@ struct SoundWidget {
 
     // Misc
     can_sleep_hint: bool,
+    // Display
+    display_style: DisplayStyle,
 }
 impl SoundWidget {
     // Allow much deeper zoom-in (smaller samples-per-pixel).
@@ -1230,15 +1470,11 @@ impl SoundWidget {
     
     fn is_animating(&self, input: &InputState) -> bool {
         const EPS: f64 = 0.0008;
-        // Check if currently dragging/selecting
-        input.lmb || input.mmb || input.rmb || self.selecting ||
-        // Check if zoom/pan are converging to targets
+        // Dragging pan or converging to targets
+        input.mmb || input.rmb ||
         (self.h_zoom_ratio - self.target_hzoom_ratio).abs() > EPS ||
         (self.h_offset - self.target_hoffset).abs() > EPS ||
-        // Check if mouse has velocity
-        input.mouse_vel_x.abs() > EPS ||
-        // Check if playback is active
-        self.is_playing
+        input.mouse_vel_x.abs() > EPS
     }
     fn new() -> Self {
         Self {
@@ -1248,12 +1484,6 @@ impl SoundWidget {
             top: 0,
             target_hzoom_ratio: -1.0,
             target_hoffset: 0.0,
-            playback_pos: -1.0,
-            selection_start: -1,
-            selection_end: -1,
-            selecting: false,
-            playback_idx: 0,
-            is_playing: false,
             h_offset: 0.0,
             h_zoom_ratio: -1.0,
             display_mins: vec![],
@@ -1263,6 +1493,7 @@ impl SoundWidget {
             lines_scratch: Vec::with_capacity(4096),
             sound: None,
             can_sleep_hint: false,
+            display_style: DisplayStyle::Split,
         }
     }
     fn set_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -1282,11 +1513,6 @@ impl SoundWidget {
         self.target_hoffset = 0.0;
         self.h_zoom_ratio = -1.0;
         self.target_hzoom_ratio = -1.0;
-        self.playback_pos = -1.0;
-        self.selection_start = -1;
-        self.selection_end = -1;
-        self.playback_idx = 0;
-        self.is_playing = false;
         Ok(())
     }
     fn open_mp3_data(&mut self, mp3_data: &[u8]) -> Result<()> {
@@ -1296,11 +1522,6 @@ impl SoundWidget {
         self.target_hoffset = 0.0;
         self.h_zoom_ratio = -1.0;
         self.target_hzoom_ratio = -1.0;
-        self.playback_pos = -1.0;
-        self.selection_start = -1;
-        self.selection_end = -1;
-        self.playback_idx = 0;
-        self.is_playing = false;
         Ok(())
     }
     
@@ -1339,11 +1560,6 @@ impl SoundWidget {
         self.target_hoffset = 0.0;
         self.h_zoom_ratio = -1.0;
         self.target_hzoom_ratio = -1.0;
-        self.playback_pos = -1.0;
-        self.selection_start = -1;
-        self.selection_end = -1;
-        self.playback_idx = 0;
-        self.is_playing = false;
     }
 
     fn nearly_equal(a: f64, b: f64) -> bool {
@@ -1359,41 +1575,7 @@ impl SoundWidget {
             && y < self.top + self.height
     }
 
-    fn get_sample_index_from_screen_pos(&mut self, screen_x: i32) -> i64 {
-        if let Some(snd) = &mut self.sound {
-            let mut rv = self.h_offset + (screen_x - self.left) as f64 * self.h_zoom_ratio + 0.5;
-            if rv < 0.0 {
-                rv = 0.0;
-            } else {
-                let len = snd.get_length() as f64;
-                if rv >= len {
-                    rv = len - 1.0;
-                }
-            }
-            rv as i64
-        } else {
-            0
-        }
-    }
-    fn get_screen_pos_from_sample_index(&self, sample_idx: i64) -> f64 {
-        self.left as f64 + ((sample_idx as f64) - self.h_offset) / self.h_zoom_ratio
-    }
 
-    fn advance_selection(&mut self, input: &mut InputState) {
-        if self.is_mouse_in_bounds(input) && input.lmb_clicked {
-            self.selection_start = self.get_sample_index_from_screen_pos(input.mouse_x);
-            self.selection_end = -1;
-            self.selecting = true;
-        }
-        if self.selecting {
-            if input.lmb {
-                self.selection_end = self.get_sample_index_from_screen_pos(input.mouse_x);
-                self.can_sleep_hint = false;
-            } else {
-                self.selecting = false;
-            }
-        }
-    }
 
     fn apply_phase_locked_zoom(&mut self, spp_new: f64, anchor_px: f64, total_len: i64) {
         // Old zoom (current frame)
@@ -1426,40 +1608,14 @@ impl SoundWidget {
         self.can_sleep_hint = false;
     }
 
-    fn advance_playback_pos(&mut self, dt: f32) {
-        if self.playback_idx < 0 {
-            return;
-        }
-        let pix_dist =
-            ((self.playback_idx as f64) - self.playback_pos).abs() / self.h_zoom_ratio;
-        if Self::nearly_equal(pix_dist, 0.0) {
-            return;
-        }
-        self.can_sleep_hint = false;
-        if dt > 0.1 {
-            self.playback_pos = self.playback_idx as f64;
-        } else {
-            for _ in 0..10 {
-                let damping = (dt as f64) * 4.0;
-                self.playback_pos =
-                    (self.playback_idx as f64) * damping + self.playback_pos * (1.0 - damping);
-            }
-        }
-    }
 
 
     fn advance(&mut self, input: &mut InputState, mut dt: f32) {
         // Pull immutable facts we need without borrowing `self` across calls.
-        let (total_len, sample_rate) = if let Some(s) = self.sound.as_ref() {
-            let len = if let Some(first) = s.channels.get(0) {
-                first.get_length() as i64
-            } else {
-                0
-            };
-            (len, s.sample_rate)
+        let total_len = if let Some(s) = self.sound.as_ref() {
+            s.channels.get(0).map(|c| c.get_length() as i64).unwrap_or(0)
         } else {
-            // Default values when no sound is loaded
-            (44100 * 10, 44100) // 10 seconds of samples at 44100 Hz
+            44100 * 10 // 10 seconds fallback
         };
 
         if self.h_zoom_ratio < 0.0 {
@@ -1467,17 +1623,6 @@ impl SoundWidget {
             self.h_zoom_ratio = (total_len as f64) / (self.width as f64);
             self.target_hzoom_ratio = self.h_zoom_ratio;
         }
-
-        // Playback advance (simulate audio system) if playing and sound is loaded
-        if self.is_playing && self.sound.is_some() {
-            self.playback_idx += (sample_rate as f32 * dt) as i64;
-            if self.playback_idx >= total_len {
-                self.playback_idx = total_len - 1;
-                self.is_playing = false;
-            }
-        }
-
-        self.advance_selection(input);
 
 
         // Avoid "first frame after sleep" giant dt; we always run continuously, but clamp
@@ -1525,12 +1670,6 @@ impl SoundWidget {
             self.target_hoffset -= input.mouse_vel_x * self.h_zoom_ratio * 50.0;
         }
 
-        // LMB click sets playback index
-        if input.lmb_clicked && self.is_mouse_in_bounds(input) {
-            self.playback_idx = self.get_sample_index_from_screen_pos(input.mouse_x);
-            self.playback_pos = self.playback_idx as f64;
-            self.can_sleep_hint = false;
-        }
 
         // Keyboard input
         let key_anchor_px = 0.5 * self.width as f64;
@@ -1568,10 +1707,6 @@ impl SoundWidget {
             self.can_sleep_hint = false;
         }
 
-        if input.key_down(KeyCode::Space) {
-            self.is_playing = !self.is_playing;
-            self.can_sleep_hint = false;
-        }
         if input.key_down(KeyCode::KeyD) {
             self.show_sample_dots = !self.show_sample_dots;
             self.can_sleep_hint = false;
@@ -1612,7 +1747,54 @@ impl SoundWidget {
             self.can_sleep_hint = false;
         }
 
-        self.advance_playback_pos(dt);
+    }
+
+    #[inline]
+    fn cycle_display_style(&mut self, reverse: bool) {
+        self.display_style = match (self.display_style, reverse) {
+            (DisplayStyle::Split, false) => DisplayStyle::Mono,
+            (DisplayStyle::Mono,  false) => DisplayStyle::Split,
+            (DisplayStyle::Split, true)  => DisplayStyle::Mono,
+            (DisplayStyle::Mono,  true)  => DisplayStyle::Split,
+        };
+        self.can_sleep_hint = false;
+    }
+
+    #[inline]
+    fn channel_tint(&self, ch_idx: usize, nch: usize, alpha: f32) -> [f32;4] {
+        let mut c = if nch <= 1 {
+            WAVE_PRIMARY
+        } else {
+            // Progressively lighter shades for additional channels.
+            let amt = (ch_idx as f32) / ((nch - 1) as f32) * 0.6;
+            lighten_rgba(WAVE_PRIMARY, amt)
+        };
+        c[3] = alpha;
+        c
+    }
+
+    /// Unified lane construction for Split and Mono so both rendering styles
+    /// share identical y-mid placement and vertical zoom logic.
+    fn build_lanes<'a>(&self, sref: &'a Sound) -> Vec<(Lane<'a>, f64, f64)> {
+        let height = self.height.max(1) as f64;
+        let mut lanes: Vec<(Lane<'a>, f64, f64)> = Vec::new();
+        match self.display_style {
+            DisplayStyle::Split => {
+                let nch = sref.num_channels.max(1) as i32;
+                let v_zoom_ratio = height / (65536.0 * (nch as f64));
+                let ch_h = (self.height / nch) as i32;
+                for (ci, ch) in sref.channels.iter().enumerate() {
+                    let y_mid = (self.top + ch_h * (ci as i32) + ch_h / 2) as f64;
+                    lanes.push((Lane::Channel(ch), y_mid, v_zoom_ratio));
+                }
+            }
+            DisplayStyle::Mono => {
+                let v_zoom_ratio = height / 65536.0;
+                let y_mid = (self.top as f64) + height * 0.5;
+                lanes.push((Lane::MonoMix(&sref.channels[..]), y_mid, v_zoom_ratio));
+            }
+        }
+        lanes
     }
 
 }
@@ -2381,6 +2563,7 @@ impl Gpu {
     fn render(
         &mut self,
         channel_spans: &[Vec<ColSpan>],
+        channel_tints: &[[f32;4]],
         rects: &Vec<([f32;2], [f32;2], [f32;4])>,
         dots: &Vec<CircleInstance>,
         dot_color: [f32;4],
@@ -2426,13 +2609,12 @@ impl Gpu {
         if use_blend { rpass.set_pipeline(&self.cols_pipeline); }
         else         { rpass.set_pipeline(&self.cols_pipeline_opaque); }
 
-        let tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, columns_alpha];
         rpass.set_bind_group(0, &self.cols_bind, &[]);
 
         // Draw each channel with its own VB slice; instance range starts at 0
         let stride_bytes = std::mem::size_of::<ColSpan>() as u64;
         let mut base_items: u64 = 0;
-        for spans in channel_spans.iter() {
+        for (ci, spans) in channel_spans.iter().enumerate() {
             let count = spans.len() as u32;
             if count == 0 { continue; }
 
@@ -2440,7 +2622,12 @@ impl Gpu {
             let byte_len = (count as u64) * stride_bytes;
             rpass.set_vertex_buffer(0, self.cols_vbuf.slice(byte_off..byte_off + byte_len));
 
-            // Center columns on pixel centers; no base offset needed
+            // Per-channel tint (fallback to blue if missing)
+            let mut tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, columns_alpha];
+            if ci < channel_tints.len() {
+                tint = channel_tints[ci];
+                tint[3] = columns_alpha; // apply current alpha fade
+            }
             let cu = ColUniform { viewport: vp, x_offset: 0.5, _pad: 0.0, tint };
             self.queue.write_buffer(&self.cols_uniform, 0, bytemuck::bytes_of(&cu));
 
@@ -2529,8 +2716,21 @@ impl ApplicationHandler for App {
         }
         env_logger::init();
 
+        #[allow(unused_mut)]
+        let mut window_attributes = Window::default_attributes()
+            .with_title("")
+            .with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0));
+
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            window_attributes = window_attributes
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true);
+        }
+
         let window = std::sync::Arc::new(event_loop
-            .create_window(Window::default_attributes().with_title("Sound Shovel (wgpu)"))
+            .create_window(window_attributes)
             .expect("create window"));
         let size = window.inner_size();
 
@@ -2647,209 +2847,94 @@ impl ApplicationHandler for App {
                 self.widget.advance(&mut self.input, dtf);
                 // Build per-channel ColSpan lists and overlays
                 let mut channel_spans: Vec<Vec<ColSpan>> = Vec::new();
-                let mut rects: Vec<([f32;2],[f32;2],[f32;4])> = Vec::new(); // (p0(x0,y0), p1(x1,y1), rgba)
+                let rects: Vec<([f32;2],[f32;2],[f32;4])> = Vec::new(); // (p0, p1, rgba)
+                let mut channel_tints: Vec<[f32;4]> = Vec::new();
+                let mut sample_spacing: f32 = 1.0;
+
                 if let Some(sref) = self.widget.sound.as_ref() {
-                    let num_channels = sref.num_channels.max(1) as i32;
-                    let height = self.widget.height.max(1) as f64;
-                    let width = self.widget.width.max(1) as usize;
-                    let v_zoom_ratio = height / (65536.0 * (num_channels as f64));
-                    for chan_idx in 0..sref.num_channels {
-                        let ch = &sref.channels[chan_idx];
-                        // ensure mins/maxes buffers sized
-                        if self.widget.display_mins.len() != width {
-                            self.widget.display_mins = vec![0; width];
-                            self.widget.display_maxes = vec![0; width];
-                        }
-                        ch.calc_display_data(
+                    let width  = self.widget.width.max(1)  as usize;
+
+                    // Build lanes once; they borrow only from `sref` now.
+                    let lanes = self.widget.build_lanes(sref);
+
+                    // Local scratch buffers to avoid mutably borrowing `self.widget` fields.
+                    let mut display_mins   = vec![0i16; width];
+                    let mut display_maxes  = vec![0i16; width];
+                    let mut scratch_mins   = vec![i16::MAX; width];
+                    let mut scratch_maxes  = vec![i16::MIN; width];
+
+                    // For each lane: gather per-pixel extents via shared path, then emit spans + midlines.
+                    for (li, (lane, y_mid, v_zoom_ratio)) in lanes.iter().enumerate() {
+                        lane.fill_pixel_extents(
                             self.widget.h_offset,
-                            &mut self.widget.display_mins,
-                            &mut self.widget.display_maxes,
                             width,
                             self.widget.h_zoom_ratio,
+                            &mut display_mins,
+                            &mut display_maxes,
+                            &mut scratch_mins,
+                            &mut scratch_maxes,
                         );
-                        let channel_height = (self.widget.height / num_channels) as i32;
-                        let y_mid = (self.widget.top
-                            + channel_height * (chan_idx as i32)
-                            + channel_height / 2) as f64;
-                        let mut spans = vec![ColSpan::default(); width];
-                        for x in 0..(self.widget.width as usize) {
-                            let maxv = self.widget.display_maxes[x] as f64;
-                            let minv = self.widget.display_mins[x] as f64;
-                            let y0 = y_mid - maxv * v_zoom_ratio;
-                            let y1 = y_mid - minv * v_zoom_ratio;
-
-                            // Keep within framebuffer bounds, but do NOT round to integers.
-                            let y_min = y0.min(y1).max(0.0);
-                            let y_max = y0.max(y1).min(self.widget.height as f64);
-
-                            spans[x] = ColSpan { y_min: y_min as f32, y_max: y_max as f32 };
-                        }
+                        let spans = spans_from_extents(
+                            *y_mid,
+                            *v_zoom_ratio,
+                            width,
+                            self.widget.height,
+                            &scratch_mins,
+                            &scratch_maxes,
+                        );
                         channel_spans.push(spans);
-                        // midlines
-                        let ml_y = y_mid as f32;
-                        rects.push(([0.0, ml_y],[self.widget.width as f32, ml_y+1.0], rgba_u8(255,255,255,60)));
-                        let ml2_y = (y_mid + (32767.0 * v_zoom_ratio)) as f32;
-                        rects.push(([0.0, ml2_y],[self.widget.width as f32, ml2_y+1.0], rgba_u8(255,255,255,60)));
+                        channel_tints.push(self.widget.channel_tint(li, lanes.len(), 1.0));
                     }
-                    // selection overlay or marker
-                    if self.widget.selection_start >= 0 {
-                        let sel_col = rgba_u8(255,40,59,63);
-                        if self.widget.selection_end >= 0 {
-                            let mut s = self.widget.selection_start;
-                            let mut e = self.widget.selection_end;
-                            if e < s { std::mem::swap(&mut s, &mut e); }
-                            let x1 = self.widget.get_screen_pos_from_sample_index(s) as f32;
-                            let x2 = self.widget.get_screen_pos_from_sample_index(e) as f32 + 1.0;
-                            rects.push(([x1, self.widget.top as f32],[x2, (self.widget.top + self.widget.height) as f32], sel_col));
-                        } else {
-                            // vertical marker with gamma-ish two-pixel blend
-                            let x = self.widget.get_screen_pos_from_sample_index(self.widget.selection_start) as f32;
-                            let xf = x.fract();
-                            let a1 = (1.0 - xf).powf(0.75) * (90.0/255.0);
-                            let a2 = xf.powf(0.75) * (90.0/255.0);
-                            rects.push(([x.floor(), 0.0],[x.floor()+1.0, self.widget.height as f32], [sel_col[0],sel_col[1],sel_col[2],a1]));
-                            rects.push(([x.ceil(), 0.0],[x.ceil()+1.0, self.widget.height as f32], [sel_col[0],sel_col[1],sel_col[2],a2]));
-                        }
-                    }
-                    // playback marker
-                    if self.widget.playback_idx > 0 {
-                        let x = self.widget.get_screen_pos_from_sample_index(self.widget.playback_pos as i64) as f32;
-                        let xf = x.fract();
-                        let a1 = (1.0 - xf).powf(0.75) * (90.0/255.0);
-                        let a2 = xf.powf(0.75) * (90.0/255.0);
-                        let white = [1.0,1.0,1.0,0.0];
-                        rects.push(([x.floor(), 0.0],[x.floor()+1.0, self.widget.height as f32], [white[0],white[1],white[2],a1]));
-                        rects.push(([x.ceil(), 0.0],[x.ceil()+1.0, self.widget.height as f32], [white[0],white[1],white[2],a2]));
-                    }
-                }
-
-                // Generate dots for visible samples + smooth curve segments
-                self.widget.dots_scratch.clear();
-                let dots = &mut self.widget.dots_scratch;
-                let mut sample_spacing = 1.0f32; // passed to the shader
-                self.widget.lines_scratch.clear();
-                let line_segments = &mut self.widget.lines_scratch;
-
-                if let Some(sref) = self.widget.sound.as_ref() {
-                    let sample_dx_px = (1.0 / self.widget.h_zoom_ratio) as f32; // px between adjacent samples
+                    
+                    // Generate dots for visible samples + smooth curve segments (use locals)
+                    let mut dots_local:  Vec<CircleInstance> = Vec::new();
+                    let mut lines_local: Vec<LineInstance>   = Vec::new();
+                    let sample_dx_px = (1.0 / self.widget.h_zoom_ratio) as f32;
                     if self.widget.show_sample_dots && sample_dx_px >= SoundWidget::DOTS_MIN_SPACING_PX {
                         let total_len = sref.channels.get(0).map(|c| c.get_length()).unwrap_or(0);
                         if total_len > 0 {
-                            // Visible absolute sample range [s0, s1)
                             let s0 = self.widget.h_offset.floor().max(0.0) as usize;
                             let s1 = ((self.widget.h_offset
-                                    + (self.widget.width as f64) * self.widget.h_zoom_ratio)
-                                    .ceil() as usize + 1).min(total_len);
+                                + (self.widget.width as f64) * self.widget.h_zoom_ratio)
+                                .ceil() as usize + 1).min(total_len);
 
                             sample_spacing = sample_dx_px;
 
-                            let num_channels = sref.num_channels.max(1) as i32;
-                            let height = self.widget.height.max(1) as f64;
-                            let v_zoom_ratio = height / (65536.0 * (num_channels as f64));
-                            let channel_height = (self.widget.height / num_channels) as i32;
-
-                            for chan_idx in 0..sref.num_channels {
-                                let ch = &sref.channels[chan_idx];
-                                let mut remaining = s1.saturating_sub(s0);
-                                let mut pos = ch.get_sound_pos_from_sample_idx(s0 as i64);
-                                let mut abs_idx = s0;
-                                let y_mid = (self.widget.top + channel_height * (chan_idx as i32) + channel_height / 2) as f64;
-
-                                // Collect (x,y) points per channel for curve building
-                                let mut pts: Vec<[f32;2]> = Vec::with_capacity(remaining.min(8192));
-                                while remaining > 0 && pos.block_idx < ch.blocks.len() {
-                                    let block = &ch.blocks[pos.block_idx];
-                                    let avail = block.len.saturating_sub(pos.sample_idx);
-                                    let take = avail.min(remaining);
-
-                                    block.samples.prefetch_range(pos.sample_idx, take);
-
-                                    for j in 0..take {
-                                        let s = abs_idx + j;
-                                        let x = self.widget.left as f64 + ((s as f64 - self.widget.h_offset) / self.widget.h_zoom_ratio);
-                                        let x_min = self.widget.left as f64 - 4.0;
-                                        let x_max = (self.widget.left + self.widget.width + 4) as f64;
-                                        if x < x_min || x > x_max {
-                                            continue;
-                                        }
-                                        let v = block.samples.get(pos.sample_idx + j) as f64;
-                                        let y = y_mid - v * v_zoom_ratio;
-                                        dots.push(CircleInstance { cx: x as f32, cy: y as f32 });
-                                        pts.push([x as f32, y as f32]);
-                                    }
-
-                                    remaining -= take;
-                                    abs_idx += take;
-                                    if ch.increment_sound_pos(&mut pos, take).is_none() { break; }
-                                }
-
-                                // Build Catmull–Rom curve segments if spacing is large enough
-                                if sample_dx_px >= 1.0 && pts.len() >= 2 {
-                                    // 1) Evaluate y at the exact left and right edges using linear interpolation.
-                                    let s_left  = self.widget.h_offset; // fractional allowed
-                                    let s_right = self.widget.h_offset + (self.widget.width as f64) * self.widget.h_zoom_ratio;
-
-                                    let x_left  = self.widget.left as f32;
-                                    let x_right = (self.widget.left + self.widget.width) as f32;
-
-                                    let mut scan_l = ch.scan_init(s_left.floor().max(0.0) as usize);
-                                    let i0 = s_left.floor().max(0.0) as usize;
-                                    let t0 = s_left - (i0 as f64);
-                                    ch.scan_advance_to(&mut scan_l, i0);
-                                    let v0 = ch.scan_sample_at(&scan_l) as f64;
-                                    let n0 = ch.scan_peek_next(&scan_l) as f64;
-                                    let y_left = y_mid - ((1.0 - t0) * v0 + t0 * n0) * v_zoom_ratio;
-
-                                    let mut scan_r = ch.scan_init(s_right.floor().max(0.0) as usize);
-                                    let i1 = s_right.floor().max(0.0) as usize;
-                                    let t1 = s_right - (i1 as f64);
-                                    ch.scan_advance_to(&mut scan_r, i1);
-                                    let v1 = ch.scan_sample_at(&scan_r) as f64;
-                                    let n1 = ch.scan_peek_next(&scan_r) as f64;
-                                    let y_right = y_mid - ((1.0 - t1) * v1 + t1 * n1) * v_zoom_ratio;
-
-                                    // 2) Prepend/append the edge points so the curve spans the full screen width.
-                                    pts.insert(0, [x_left,  y_left  as f32]);
-                                    pts.push(         [x_right, y_right as f32]);
-
-                                    // 3) Build curve segments from pts
-                                    if pts.len() >= 4 {
-                                        // Subdivide so each segment ~≤ 6 px
-                                        let seg_px = 6.0_f32;
-                                        let steps_per_edge = ((sample_dx_px / seg_px).ceil() as i32).max(1);
-                                        let mut prev = pts[0];
-                                        for i in 0..(pts.len()-1) {
-                                            let p0 = if i == 0 { pts[0] } else { pts[i-1] };
-                                            let p1 = pts[i];
-                                            let p2 = pts[i+1];
-                                            let p3 = if i+2 < pts.len() { pts[i+2] } else { pts[i+1] };
-                                            for s in 1..=steps_per_edge {
-                                                let t = (s as f32) / (steps_per_edge as f32);
-                                                let t2 = t * t;
-                                                let t3 = t2 * t;
-                                                // Catmull–Rom spline (centripetal α=0.5 approximated by uniform CR here; works nicely for audio)
-                                                let x = 0.5 * (2.0*p1[0] + (-p0[0] + p2[0]) * t + (2.0*p0[0] - 5.0*p1[0] + 4.0*p2[0] - p3[0]) * t2 + (-p0[0] + 3.0*p1[0] - 3.0*p2[0] + p3[0]) * t3);
-                                                let y = 0.5 * (2.0*p1[1] + (-p0[1] + p2[1]) * t + (2.0*p0[1] - 5.0*p1[1] + 4.0*p2[1] - p3[1]) * t2 + (-p0[1] + 3.0*p1[1] - 3.0*p2[1] + p3[1]) * t3);
-                                                line_segments.push(LineInstance { x0: prev[0], y0: prev[1], x1: x, y1: y });
-                                                prev = [x, y];
-                                            }
-                                        }
-                                    } else if pts.len() >= 2 {
-                                        // Fallback: simple straight line segments for very few points
-                                        for i in 0..(pts.len()-1) {
-                                            line_segments.push(LineInstance { 
-                                                x0: pts[i][0], y0: pts[i][1], 
-                                                x1: pts[i+1][0], y1: pts[i+1][1] 
-                                            });
-                                        }
-                                    }
-                                }
+                            for (lane, y_mid, v_zoom_ratio) in lanes.iter() {
+                                build_lane_dots_and_curve(
+                                    lane,
+                                    self.widget.left,
+                                    self.widget.width,
+                                    self.widget.h_offset,
+                                    self.widget.h_zoom_ratio,
+                                    s0, s1,
+                                    *y_mid,
+                                    *v_zoom_ratio,
+                                    sample_dx_px,
+                                    &mut dots_local,
+                                    &mut lines_local
+                                );
                             }
                         }
                     }
-                }
-
-                // Present
+                    
+                    // Present
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        let dot_color = [52.0/255.0, 152.0/255.0, 219.0/255.0, 1.0];
+                        let sdx = (1.0 / self.widget.h_zoom_ratio) as f32;
+                        let t = ((sdx - 1.0) / (4.0 - 1.0)).clamp(0.0, 1.0);
+                        let smooth = t * t * (3.0 - 2.0 * t);
+                        let columns_alpha = 1.0 - smooth;
+                        let line_thickness_px = (sdx * 0.18).clamp(1.2, 2.6);
+                        let line_color = [52.0/255.0, 152.0/255.0, 219.0/255.0, smooth];
+                        let _ = gpu.render(
+                            &channel_spans, &channel_tints, &rects,
+                            &dots_local, dot_color, sample_spacing,
+                            &lines_local, line_color, line_thickness_px, columns_alpha
+                        );
+                    }
+                } else {
+                // Present (fallback when no sound)
                 if let Some(gpu) = self.gpu.as_mut() {
                     // Match waveform color exactly: same blue as the column lines
                     let dot_color = [52.0/255.0, 152.0/255.0, 219.0/255.0, 1.0];
@@ -2860,10 +2945,13 @@ impl ApplicationHandler for App {
                     let columns_alpha = 1.0 - smooth;
                     let line_thickness_px = (sdx * 0.18).clamp(1.2, 2.6);
                     let line_color = [52.0/255.0, 152.0/255.0, 219.0/255.0, smooth];
-                    let _ = gpu.render(&channel_spans, &rects, &dots, dot_color, sample_spacing, &line_segments, line_color, line_thickness_px, columns_alpha);
+                    let _ = gpu.render(&channel_spans, &channel_tints, &rects, &self.widget.dots_scratch, dot_color, sample_spacing, &self.widget.lines_scratch, line_color, line_thickness_px, columns_alpha);
+                }
                 }
 
-                // Input one-shots are already cleared in about_to_wait. Nothing else to do here.
+                // Clear per-frame one-shots after rendering so this frame can consume them
+                self.input.end_frame();
+                self.input.begin_frame();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.on_cursor(position.x, position.y);
@@ -2872,6 +2960,14 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                // Left-click cycles display styles; Shift+Left cycles backwards
+                if button == MouseButton::Left && state.is_pressed() {
+                    let reverse = self.input.mods.shift_key();
+                    self.widget.cycle_display_style(reverse);
+                    if let Some(win) = self.window.as_ref() { win.request_redraw(); }
+                    return; // no other left-click behavior (selection/playback removed)
+                }
+
                 self.input.on_mouse_input(button, state.is_pressed());
                 if let Some(win) = self.window.as_ref() {
                     win.request_redraw();
@@ -2907,9 +3003,6 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
         }
-        // Clear per-frame one-shots right before sleeping to keep wheel/drag sticky during bursts.
-        self.input.end_frame();
-        self.input.begin_frame();
     }
 }
 
