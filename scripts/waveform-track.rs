@@ -1386,6 +1386,37 @@ impl SoundWidget {
         }
     }
 
+    fn apply_phase_locked_zoom(&mut self, spp_new: f64, anchor_px: f64, total_len: i64) {
+        // Old zoom (current frame)
+        let spp_old = self.h_zoom_ratio.max(Self::MIN_SPP);
+
+        // Pixel-locked centers before zoom
+        let first_center_old = (self.h_offset / spp_old).round() * spp_old;
+
+        // Which pixel are we anchoring to?
+        let k = anchor_px.clamp(0.0, self.width as f64 - 1.0).floor();
+
+        // Keep the exact same sample-space center under pixel k
+        let s_anchor_center = first_center_old + k * spp_old;
+
+        // New first pixel's center to preserve phase at new scale
+        let mut first_center_new = s_anchor_center - k * spp_new;
+
+        // In-bounds clamp
+        let max_spp = (total_len as f64) / (self.width as f64);
+        let spp_new = spp_new.clamp(Self::MIN_SPP, max_spp.max(Self::MIN_SPP));
+        let max_left = (total_len as f64 - (self.width as f64) * spp_new).max(0.0);
+        first_center_new = first_center_new.clamp(0.0, max_left);
+
+        // Snap immediately (no smoothing while zooming) so phase lock is visible now.
+        self.target_hzoom_ratio = spp_new;
+        self.h_zoom_ratio       = spp_new;
+        self.target_hoffset     = first_center_new;
+        self.h_offset           = first_center_new;
+
+        self.can_sleep_hint = false;
+    }
+
     fn advance_playback_pos(&mut self, dt: f32) {
         if self.playback_idx < 0 {
             return;
@@ -1439,10 +1470,6 @@ impl SoundWidget {
 
         self.advance_selection(input);
 
-        let h_zoom_before = self.h_zoom_ratio;
-        let max_hoffset =
-            total_len as f64 - (self.width as f64) * self.h_zoom_ratio;
-        if max_hoffset < 0.0 { /* computed value never read afterward; just keep flow */ }
 
         // Avoid "first frame after sleep" giant dt; we always run continuously, but clamp
         if self.can_sleep_hint {
@@ -1452,16 +1479,24 @@ impl SoundWidget {
 
         // Mouse input: wheel zoom steps
         const ZOOM_INCREMENT: f64 = 1.3;
-        if input.mouse_vel_z_steps < 0 {
-            for _ in 0..(-input.mouse_vel_z_steps) {
-                self.target_hzoom_ratio *= ZOOM_INCREMENT;
+        if input.mouse_vel_z_steps != 0 {
+            // Compute the new spp from discrete steps
+            let mut spp_new = self.h_zoom_ratio;
+            let steps = input.mouse_vel_z_steps.abs() as usize;
+            if input.mouse_vel_z_steps > 0 {
+                for _ in 0..steps { spp_new /= ZOOM_INCREMENT; } // zoom in
+            } else {
+                for _ in 0..steps { spp_new *= ZOOM_INCREMENT; } // zoom out
             }
-            self.can_sleep_hint = false;
-        } else if input.mouse_vel_z_steps > 0 {
-            for _ in 0..input.mouse_vel_z_steps {
-                self.target_hzoom_ratio /= ZOOM_INCREMENT;
-            }
-            self.can_sleep_hint = false;
+
+            // Anchor to cursor if inside, otherwise screen center
+            let anchor_px = if self.is_mouse_in_bounds(input) {
+                (input.mouse_x - self.left) as f64
+            } else {
+                0.5 * self.width as f64
+            };
+
+            self.apply_phase_locked_zoom(spp_new, anchor_px, total_len);
         }
 
         // Trackpad/mouse horizontal scroll -> pan
@@ -1489,22 +1524,20 @@ impl SoundWidget {
         }
 
         // Keyboard input
-        let key_zoom_increment = 1.0 + 1.3 * (dt as f64);
+        let key_anchor_px = 0.5 * self.width as f64;
+        let kstep = 1.0 + 1.3 * (dt as f64);
+
         if input.key(KeyCode::ArrowUp) {
-            self.target_hzoom_ratio /= key_zoom_increment;
-            self.can_sleep_hint = false;
+            self.apply_phase_locked_zoom(self.h_zoom_ratio / kstep, key_anchor_px, total_len);
         }
         if input.key(KeyCode::ArrowDown) {
-            self.target_hzoom_ratio *= key_zoom_increment;
-            self.can_sleep_hint = false;
+            self.apply_phase_locked_zoom(self.h_zoom_ratio * kstep, key_anchor_px, total_len);
         }
         if input.key_down(KeyCode::PageUp) {
-            self.target_hzoom_ratio /= key_zoom_increment * 8.0;
-            self.can_sleep_hint = false;
+            self.apply_phase_locked_zoom(self.h_zoom_ratio / (kstep * 8.0), key_anchor_px, total_len);
         }
         if input.key_down(KeyCode::PageDown) {
-            self.target_hzoom_ratio *= key_zoom_increment * 8.0;
-            self.can_sleep_hint = false;
+            self.apply_phase_locked_zoom(self.h_zoom_ratio * (kstep * 8.0), key_anchor_px, total_len);
         }
 
         let key_h_scroll_impulse = 1000.0 * self.h_zoom_ratio * (dt as f64);
@@ -1550,27 +1583,6 @@ impl SoundWidget {
             self.h_offset = factor2 * self.h_offset + factor1 * self.target_hoffset;
         }
 
-        // Zoom anchoring correction (disable near MIN_SPP to prevent drift)
-        if self.h_zoom_ratio > Self::MIN_SPP * 1.05 && h_zoom_before > Self::MIN_SPP * 1.05 {
-            let num_visible = (self.width as f64) * h_zoom_before;
-            let mut keep_thing = (self.selection_start as f64 - self.h_offset) / num_visible;
-            if keep_thing < 0.0 || keep_thing > 1.0 {
-                // fallback to middle
-                keep_thing = 0.5;
-            }
-            let delta = h_zoom_before / self.h_zoom_ratio;
-            let tmp = if delta < 1.0 {
-                let mut t = (delta - 1.0) * num_visible;
-                t *= keep_thing / delta;
-                t
-            } else {
-                let mut t = -((1.0 - delta) * num_visible);
-                t *= keep_thing / delta;
-                t
-            };
-            self.target_hoffset += tmp;
-            self.h_offset += tmp;
-        }
 
         // Enforce constraints (again)
         let mut max_hoffset =
