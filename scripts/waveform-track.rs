@@ -545,112 +545,64 @@ impl SoundChannel {
         *out_min = mn; *out_max = mx;
     }
 
-    /// Port of CalcDisplayData
+    /// Port of CalcDisplayData with pixel-locked sampling to prevent shimmer
     fn calc_display_data(
         &self,
-        start_sample_idx_f: f64,          // allow fractional offset
+        start_sample_idx_f: f64,          // fractional offset allowed
         mins: &mut [i16],
         maxes: &mut [i16],
         width_in_pixels: usize,
         samples_per_pixel: f64,
     ) {
-        // Sub-sample continuous path: amortized O(1) per pixel, no re-scans.
-        if samples_per_pixel < 1.0 {
-            let total = self.get_length().saturating_sub(1);
-            if total == 0 { mins.fill(0); maxes.fill(0); return; }
-            let mut scan = self.scan_init(start_sample_idx_f.floor().max(0.0) as usize);
+        // -------- Pixel-locked sampling (prevents shimmer) --------
+        // Lock the center of each pixel's sample window to a grid that moves only
+        // when the view crosses a *physical* pixel boundary. Identical in spirit
+        // to Mixxx's xVisualFrame/maxSamplingRange rounding.
+        let total = self.get_length().saturating_sub(1);
+        if total == 0 { mins.fill(0); maxes.fill(0); return; }
 
-            for x in 0..width_in_pixels {
-                let s0 = start_sample_idx_f + (x as f64) * samples_per_pixel;
-                let s1 = (s0 + samples_per_pixel).min(total as f64);
+        let spp = samples_per_pixel.max(1.0 / 4096.0); // avoid 0
+        let half = 0.5 * spp;
+        // Seed the first pixel's center on the spp grid.
+        let first_center = (start_sample_idx_f / spp).round() * spp;
 
-                // y0
-                let i0 = s0.floor() as usize;
-                let t0 = s0 - (i0 as f64);
-                self.scan_advance_to(&mut scan, i0);
-                // tiny, deterministic prefetch around i0
-                if scan.pos.block_idx < self.blocks.len() {
-                    let b = &self.blocks[scan.pos.block_idx];
-                    b.samples.prefetch_range(scan.pos.sample_idx, 2);
-                }
-                let v0 = self.scan_sample_at(&scan) as f64;
-                let n0 = self.scan_peek_next(&scan) as f64;
-                let y0 = v0 * (1.0 - t0) + n0 * t0;
-
-                // y1 (use a copy so the main scanner stays at i0 for the next pixel)
-                let i1 = s1.floor() as usize;
-                let t1 = s1 - (i1 as f64);
-                let mut scan2 = scan;
-                self.scan_advance_to(&mut scan2, i1);
-                if scan2.pos.block_idx < self.blocks.len() {
-                    let b = &self.blocks[scan2.pos.block_idx];
-                    b.samples.prefetch_range(scan2.pos.sample_idx, 2);
-                }
-                let v1 = self.scan_sample_at(&scan2) as f64;
-                let n1 = self.scan_peek_next(&scan2) as f64;
-                let y1 = v1 * (1.0 - t1) + n1 * t1;
-
-                let (mnf, mxf) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
-                // convert to i16, clamped
-                let mn = mnf.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-                let mx = mxf.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-                // Join with previous to avoid gaps (same logic as original)
-                if x > 0 {
-                    if mn > maxes[x - 1] {
-                        mins[x] = maxes[x - 1] + 1;
-                        maxes[x] = mx;
-                    } else if mx < mins[x - 1] {
-                        maxes[x] = mins[x - 1] - 1;
-                        mins[x] = mn;
-                    } else {
-                        mins[x] = mn;
-                        maxes[x] = mx;
-                    }
-                } else {
-                    mins[x] = mn;
-                    maxes[x] = mx;
-                }
-            }
-            return;
-        }
-
-        // Original ≥1 spp path (uses LUTs), starting from integral floor.
-        let mut pos = self.get_sound_pos_from_sample_idx(start_sample_idx_f.floor() as i64);
-        let width_err_per_px = samples_per_pixel - samples_per_pixel.floor();
-        let mut err = 0.0_f64;
+        // We'll walk a scanner forward monotonically; per-pixel we advance it to
+        // the rounded window start and then gather using the LUT pyramid.
+        let start0 = ((first_center - half).round()).clamp(0.0, total as f64) as usize;
+        let mut scan = self.scan_init(start0);
 
         for x in 0..width_in_pixels {
-            if pos.block_idx < self.blocks.len() {
-                let mut samples_this_px = samples_per_pixel.floor() as usize;
-                if err > 1.0 {
-                    samples_this_px += 1;
-                    err -= 1.0;
-                }
-                err += width_err_per_px;
+            let center = first_center + (x as f64) * spp;
+            let s0 = (center - half).round();
+            let s1 = (center + half).round();
 
-                let mut mn = 0i16;
-                let mut mx = 0i16;
-                self.calc_min_max_for_range_lod(&mut pos, samples_this_px.max(1), &mut mn, &mut mx);
+            // Integer, clamped window [i0, i1)
+            let i0 = s0.clamp(0.0, total as f64) as usize;
+            let mut i1 = s1.clamp(0.0, total as f64) as usize;
+            if i1 <= i0 { i1 = (i0 + 1).min(total); }
 
-                // Join vlines with previous to avoid gaps
-                if x > 0 {
-                    if mn > maxes[x - 1] {
-                        mins[x] = maxes[x - 1] + 1;
-                        maxes[x] = mx;
-                    } else if mx < mins[x - 1] {
-                        maxes[x] = mins[x - 1] - 1;
-                        mins[x] = mn;
-                    } else {
-                        mins[x] = mn;
-                        maxes[x] = mx;
-                    }
+            // Advance scanner to window start and gather min/max across the window.
+            self.scan_advance_to(&mut scan, i0);
+            let mut mn = 0i16;
+            let mut mx = 0i16;
+            let mut tmp_pos = scan.pos; // don't disturb the scanner; keep amortized O(1)
+            self.calc_min_max_for_range_lod(&mut tmp_pos, i1 - i0, &mut mn, &mut mx);
+
+            // Join vlines with previous to avoid gaps (same as before).
+            if x > 0 {
+                if mn > maxes[x - 1] {
+                    mins[x] = maxes[x - 1] + 1;
+                    maxes[x] = mx;
+                } else if mx < mins[x - 1] {
+                    maxes[x] = mins[x - 1] - 1;
+                    mins[x] = mn;
                 } else {
                     mins[x] = mn;
                     maxes[x] = mx;
                 }
             } else {
-                mins[x] = 0;
-                maxes[x] = 0;
+                mins[x] = mn;
+                maxes[x] = mx;
             }
         }
     }
@@ -2422,7 +2374,8 @@ impl Gpu {
             rpass.set_vertex_buffer(0, self.cols_vbuf.slice(byte_off..byte_off + byte_len));
 
             let tint = [52.0/255.0, 152.0/255.0, 219.0/255.0, columns_alpha];
-            let cu = ColUniform { viewport: vp, x_offset: 0.0, _pad: 0.0, tint };
+            // Center each 1px column on pixel centers to avoid half-open fill bias.
+            let cu = ColUniform { viewport: vp, x_offset: 0.5, _pad: 0.0, tint };
             self.queue.write_buffer(&self.cols_uniform, 0, bytemuck::bytes_of(&cu));
             rpass.set_bind_group(0, &self.cols_bind, &[]);
 
