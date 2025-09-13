@@ -540,18 +540,15 @@ class SoundChannel {
   calc_display_data(startSampleIdxF, mins, maxs, widthPx, samplesPerPixel) {
     const len = this.getLength();
     if (!len) { mins.fill(0); maxs.fill(0); return; }
-    const spp = Math.max(samplesPerPixel, 1.0/4096.0);
-    const half = 0.5 * spp;
-    const firstCenter = Math.round(startSampleIdxF / spp) * spp;
-    const clampI0 = (v)=> Math.max(0, Math.min(len-1, Math.floor(v)));
-    const clampI1 = (v)=> Math.max(1, Math.min(len, Math.floor(v)));
 
-    const start0 = clampI0(firstCenter - half);
-    // sub-spp path: interpolate endpoints per column
-    if (spp < 1.0){
+    const spp  = Math.max(samplesPerPixel, 1.0/4096.0);
+    const half = 0.5 * spp;
+
+    // sub-SPP path (keep existing interpolation code)
+    if (spp < 1.0) {
       const total = Math.max(0, len-1)|0;
       if(total===0){ mins.fill(0); maxs.fill(0); return; }
-      let scan=this.scanInit(start0);
+      let scan=this.scanInit(Math.max(0, Math.floor(startSampleIdxF)|0));
       for(let x=0;x<widthPx;x++){
         const s0 = startSampleIdxF + x*spp;
         const s1 = Math.min(total, s0 + spp);
@@ -575,27 +572,38 @@ class SoundChannel {
       }
       return;
     }
-    // ≥1 spp path: fixed level, sync gather
-    let pos=this.getSoundPosFromSampleIdx(start0|0);
-    const width_err = spp - Math.floor(spp);
-    let err=0.0;
-    let lvl=0;
-    if(pos.block_idx<this.blocks.length){
-      const b=this.blocks[pos.block_idx];
-      lvl=this.pickLevelFor(Math.max(1, Math.floor(spp)|0), b);
-    }
-    for(let x=0;x<widthPx;x++){
-      let samples_this_px = Math.floor(spp)|0;
-      if(err>1.0){ samples_this_px += 1; err -= 1.0; }
-      err += width_err;
-      const mm={mn:0x7FFF, mx:-0x8000};
-      this.calc_min_max_for_range_lod_sync(pos, Math.max(1, samples_this_px)|0, mm);
-      const mn=mm.mn|0, mx=mm.mx|0;
-      if(x>0){
-        if(mn>maxs[x-1]){ mins[x]=maxs[x-1]+1; maxs[x]=mx; }
-        else if(mx<mins[x-1]){ maxs[x]=mins[x-1]-1; mins[x]=mn; }
-        else{ mins[x]=mn; maxs[x]=mx; }
-      }else{ mins[x]=mn; maxs[x]=mx; }
+
+    // === ≥1 SPP: exact pixel-locked windows per pixel (matches Rust) ===
+    const firstCenter = Math.round(startSampleIdxF / spp) * spp;
+    const clampI0 = (v)=> Math.max(0, Math.min(len-1, Math.floor(v)));
+    const clampI1 = (v)=> Math.max(1, Math.min(len,   Math.floor(v)));
+
+    let scan = this.scanInit(clampI0(firstCenter - half));
+    const tmpPos = new SoundPos(0,0);
+    const out = {mn:0, mx:0};
+
+    for (let x = 0; x < widthPx; x++) {
+      const center = firstCenter + x * spp;
+      const i0 = clampI0(Math.round(center - half));
+      let   i1 = clampI1(Math.round(center + half));
+      if (i1 <= i0) i1 = Math.min(len, i0 + 1);
+
+      // advance scanner to the exact start of this pixel's window,
+      // then compute min/max WITHOUT advancing the scanner itself.
+      this.scanAdvanceTo(scan, i0);
+      tmpPos.block_idx = scan.pos.block_idx;
+      tmpPos.sample_idx = scan.pos.sample_idx;
+
+      this.calc_min_max_for_range_lod_sync(tmpPos, (i1 - i0)|0, out);
+
+      const mn = out.mn|0, mx = out.mx|0;
+      if (x > 0) {
+        if (mn > maxs[x - 1]) { mins[x] = (maxs[x - 1]|0) + 1; maxs[x] = mx; }
+        else if (mx < mins[x - 1]) { maxs[x] = (mins[x - 1]|0) - 1; mins[x] = mn; }
+        else { mins[x] = mn; maxs[x] = mx; }
+      } else {
+        mins[x] = mn; maxs[x] = mx;
+      }
     }
   }
 
@@ -1775,14 +1783,15 @@ class App {
     this.columnsAlpha = 1;
   }
   resize() {
-    const maxTex=2048;
-    const dpr = Math.min(2, devicePixelRatio||1);
-    const rect = this.canvas.getBoundingClientRect();
-    const w = Math.min(maxTex, Math.max(1, Math.floor(rect.width * dpr)));
-    const h = Math.min(maxTex, Math.max(1, Math.floor(rect.height * dpr)));
+    // Keep drawingBuffer in device pixels to avoid resampling shimmer
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const w = Math.floor(this.canvas.clientWidth  * dpr);
+    const h = Math.floor(this.canvas.clientHeight * dpr);
     if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w; this.canvas.height = h;
-      this.widget.setRect(0,0, w, h);
+      this.canvas.width = w; 
+      this.canvas.height = h;
+      this.gl.viewport(0, 0, w, h);
+      this.widget.setRect(0, 0, w, h);
     }
   }
   requestFrame() {
@@ -1886,10 +1895,15 @@ class App {
 /* ----------------------------- Wire up the UI ------------------------------ */
 
 const canvas = document.getElementById('gl');
+// Get WebGL2 with AA off (we're drawing filled triangles; AA on edges isn't needed)
 const gl = canvas.getContext('webgl2', {
+  alpha: false,
   antialias: false,
-  premultipliedAlpha: false,
+  depth: false,
+  stencil: false,
   desynchronized: true,
+  preserveDrawingBuffer: false,
+  premultipliedAlpha: false,
   powerPreference: 'high-performance'
 });
 if (!gl) { alert('WebGL2 not available'); throw new Error('WebGL2 not available'); }
