@@ -1188,7 +1188,9 @@ function buildLaneDotsAndCurve(lane, left_px, width_px, h_offset, h_zoom_ratio,
     pts.unshift([x_left, y_left]); pts.push([x_right, y_right]);
 
     if (pts.length >= 4) {
-      const seg_px = 6.0, steps_per_edge = Math.max(1, Math.ceil(sample_dx_px / seg_px));
+      const seg_px = 6.0;
+      // Cap subdivision to reduce fragment work during pans
+      const steps_per_edge = Math.min(3, Math.max(1, Math.ceil(sample_dx_px / seg_px)));
       let prev = pts[0];
       for (let i=0;i<pts.length-1;i++){
         const p0 = (i===0)? pts[0]: pts[i-1];
@@ -1269,8 +1271,8 @@ const GLSL = {
                 v==2? vec2( 1.0, 1.0) :
                 v==3? vec2(-1.0,-1.0) :
                 v==4? vec2( 1.0, 1.0) : vec2(-1.0, 1.0));
-    float r = min(0.5*uSampleSpacingPx, 3.0);
-    float extent = r + 2.0;
+    float r = min(0.5*uSampleSpacingPx, 2.0); // was 3.0 - smaller max radius
+    float extent = r + 1.0;                     // was r + 2.0 - tighter quads
     vec2 p = vec2(aCx, aCy) + offs * extent;
     gl_Position = vec4(px2ndc(p), 0.0, 1.0);
     vDPx = offs * extent;
@@ -1420,6 +1422,11 @@ class GLPipelines {
     return newBytes;
   }
 
+  orphan(target, bytes) {
+    // Orphan the buffer to give the driver fresh storage and avoid stalls
+    this.gl.bufferData(target, bytes, this.gl.STREAM_DRAW);
+  }
+
   render({width, height, channelSpans, channelTints, rects,
           dots, dotColor, sampleSpacingPx, lines, lineColor, lineThicknessPx, columnsAlpha}) {
     const gl = this.gl;
@@ -1446,6 +1453,7 @@ class GLPipelines {
       // Upload merged
       let off = 0;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.colsVBO);
+      this.orphan(gl.ARRAY_BUFFER, this.colsCapacity);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, (()=>{
         const merged = new Float32Array(totalInstances*2);
         let o=0;
@@ -1490,6 +1498,7 @@ class GLPipelines {
       this.lineCapacity = this.ensureBufferCapacity(this.lineVBO, this.lineCapacity, needBytes);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.lineVBO);
+      this.orphan(gl.ARRAY_BUFFER, this.lineCapacity);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(lines));
 
       gl.bindVertexArray(this.lineVAO);
@@ -1509,6 +1518,7 @@ class GLPipelines {
       const needBytes = dots.length * 4;
       this.circleCapacity = this.ensureBufferCapacity(this.circleVBO, this.circleCapacity, needBytes);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.circleVBO);
+      this.orphan(gl.ARRAY_BUFFER, this.circleCapacity);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(dots));
 
       gl.bindVertexArray(this.circleVAO);
@@ -1781,6 +1791,7 @@ class App {
     this.lastTime = performance.now();
     this.runningRAF = null;
     this.columnsAlpha = 1;
+    this.detailMode = 'columns'; // 'columns' | 'curve' - mutually exclusive modes
   }
   resize() {
     // Keep drawingBuffer in device pixels to avoid resampling shimmer
@@ -1843,27 +1854,41 @@ class App {
         }
 
         const sdx = 1.0 / this.widget.h_zoom_ratio;
-        const tSmooth = clamp((sdx - 1.0) / (4.0 - 1.0), 0, 1);
-        const smooth = tSmooth*tSmooth*(3 - 2*tSmooth);
-        this.columnsAlpha = 1.0 - smooth;
-        const lineThickness = clamp(sdx * 0.18, 1.2, 2.6);
-        const lineColor = [WAVE_PRIMARY[0],WAVE_PRIMARY[1],WAVE_PRIMARY[2], smooth];
+        
+        // Mutually exclusive rendering modes with hysteresis
+        const TH_ON  = 1.8;   // switch to curve+dots above this
+        const TH_OFF = 1.2;   // switch back to columns below this
+        if (this.detailMode === 'columns' && sdx > TH_ON)  this.detailMode = 'curve';
+        if (this.detailMode === 'curve'   && sdx < TH_OFF) this.detailMode = 'columns';
 
-        const sample_dx_px = sdx;
-        if (this.widget.show_sample_dots && sample_dx_px >= SoundWidget.DOTS_MIN_SPACING_PX) {
-          const total_len = sound.channels[0].getLength();
-          if (total_len > 0) {
-            const s0 = Math.max(0, Math.floor(this.widget.h_offset));
-            const s1 = Math.min(total_len, Math.ceil(this.widget.h_offset + this.widget.width * this.widget.h_zoom_ratio) + 1);
+        // Use the mode - no cross-fade
+        let lineThickness = 1.5;
+        let lineColor = [WAVE_PRIMARY[0],WAVE_PRIMARY[1],WAVE_PRIMARY[2], 1.0];
+        
+        if (this.detailMode === 'columns') {
+          this.columnsAlpha = 1.0;
+          dots = [];
+          lines = [];
+        } else {
+          this.columnsAlpha = 0.0;
+          lineThickness = clamp(sdx * 0.18, 1.2, 2.6);
+          
+          const sample_dx_px = sdx;
+          if (this.widget.show_sample_dots && sample_dx_px >= SoundWidget.DOTS_MIN_SPACING_PX) {
+            const total_len = sound.channels[0].getLength();
+            if (total_len > 0) {
+              const s0 = Math.max(0, Math.floor(this.widget.h_offset));
+              const s1 = Math.min(total_len, Math.ceil(this.widget.h_offset + this.widget.width * this.widget.h_zoom_ratio) + 1);
 
-            sampleSpacing = sample_dx_px;
-            dots = [];
-            lines = [];
-            for (const [lane, y_mid, v_zoom_ratio] of lanes) {
-              buildLaneDotsAndCurve(lane, this.widget.left, this.widget.width,
-                                    this.widget.h_offset, this.widget.h_zoom_ratio,
-                                    s0, s1, y_mid, v_zoom_ratio, sample_dx_px,
-                                    dots, lines);
+              sampleSpacing = sample_dx_px;
+              dots = [];
+              lines = [];
+              for (const [lane, y_mid, v_zoom_ratio] of lanes) {
+                buildLaneDotsAndCurve(lane, this.widget.left, this.widget.width,
+                                      this.widget.h_offset, this.widget.h_zoom_ratio,
+                                      s0, s1, y_mid, v_zoom_ratio, sample_dx_px,
+                                      dots, lines);
+              }
             }
           }
         }
@@ -1907,6 +1932,10 @@ const gl = canvas.getContext('webgl2', {
   powerPreference: 'high-performance'
 });
 if (!gl) { alert('WebGL2 not available'); throw new Error('WebGL2 not available'); }
+
+// Disable dithering - less fragment work with no visual change on solid UI colors
+gl.disable(gl.DITHER);
+
 const app = new App(gl, canvas);
 app.requestFrame();
 
