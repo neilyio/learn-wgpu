@@ -39,6 +39,11 @@
     <input id="fileInput" type="file" accept="audio/*,.wav,.mp3,.flac,.ogg" />
     <button id="btnSynthetic" class="pill">Load synthetic demo</button>
     <button id="btnStyle" title="Toggle Split/Mono (click canvas too)" class="pill">Style: Split</button>
+    <label class="button pill" id="smoothWrap" style="display:flex;align-items:center;gap:.5rem">
+      Smooth
+      <input id="smoothSlider" type="range" min="0" max="100" step="1" value="0" style="width:120px">
+      <span id="smoothVal" class="muted" style="min-width:2ch;text-align:right">0</span>
+    </label>
     <span class="muted">Zoom: <kbd>⌘</kbd> + <kbd>Scroll</kbd> • Pan: <kbd>Scroll</kbd> / <kbd>MMB</kbd> drag • Keys: <kbd>↑↓</kbd> <kbd>←→</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd> <kbd>Home</kbd> <kbd>End</kbd> • Dots: <kbd>D</kbd></span>
   </div>
 </header>
@@ -1108,6 +1113,57 @@ class Lane {
   *iterSamples(_s0, _s1) { return; }
 }
 
+/* Smooth only the envelope seen in columns mode (zoomed out).
+   We smooth center=(min+max)/2 and radius=(max-min)/2 with a sliding
+   window average (box filter) using prefix sums → O(n).
+   outMins/outMaxs are Int16Arrays ready for spansFromExtents. */
+function smoothEnvelopeBox(mins, maxs, outMins, outMaxs, radiusPx, psC, psR) {
+  const n = mins.length|0;
+  if (!n || radiusPx<=0) { outMins.set(mins); outMaxs.set(maxs); return; }
+
+  // Build prefix sums of center and radius: ps[0]=0, ps[i+1]=ps[i]+val[i]
+  psC[0] = 0.0; psR[0] = 0.0;
+  for (let i=0;i<n;i++){
+    const c = 0.5*(mins[i] + maxs[i]);
+    const r = 0.5*(maxs[i] - mins[i]);
+    psC[i+1] = psC[i] + c;
+    psR[i+1] = psR[i] + r;
+  }
+
+  // Slightly less smoothing on radius → keeps waveform "body" from thinning
+  const radC = radiusPx|0;
+  const radR = Math.max(1, Math.floor(radiusPx*0.5));
+
+  let prevMn = 0, prevMx = 0;
+  for (let i=0;i<n;i++){
+    let a = i - radC; if (a<0) a=0;
+    let b = i + radC + 1; if (b>n) b=n;
+    const cntC = b - a;
+    const c = (psC[b] - psC[a]) / Math.max(1, cntC);
+
+    let ar = i - radR; if (ar<0) ar=0;
+    let br = i + radR + 1; if (br>n) br=n;
+    const cntR = br - ar;
+    const r = (psR[br] - psR[ar]) / Math.max(1, cntR);
+
+    let mn = Math.round(c - r);
+    let mx = Math.round(c + r);
+
+    // Preserve continuity constraint similar to calc_display_data
+    if (i>0){
+      if (mn > prevMx) mn = prevMx + 1;
+      else if (mx < prevMn) mx = prevMn - 1;
+    }
+
+    // Clamp to i16
+    if (mn < -32768) mn = -32768; else if (mn > 32767) mn = 32767;
+    if (mx < -32768) mx = -32768; else if (mx > 32767) mx = 32767;
+
+    outMins[i] = mn|0; outMaxs[i] = mx|0;
+    prevMn = mn; prevMx = mx;
+  }
+}
+
 /* Build spans (per-pixel vertical strips) */
 function spansFromExtents(y_mid, v_zoom_ratio, width, height_px, mins, maxes) {
   const spans = new Float32Array(width*2); // [yMin,yMax] per instance
@@ -1792,7 +1848,26 @@ class App {
     this.runningRAF = null;
     this.columnsAlpha = 1;
     this.detailMode = 'columns'; // 'columns' | 'curve' - mutually exclusive modes
+    this.smooth = 0; // 0..1 (from slider)
+    this.envelope = { psC: new Float32Array(0), psR: new Float32Array(0) }; // prefix sums scratch
   }
+
+  ensureEnvelopeScratch(n){
+    // need n+1 prefix entries
+    if (this.envelope.psC.length < n+1){
+      this.envelope.psC = new Float32Array(n+1);
+      this.envelope.psR = new Float32Array(n+1);
+    }
+  }
+
+  // Map 0..1 slider to a pixel radius.
+  // Quadratic response gives more control at the low end.
+  computeSmoothRadiusPx(){
+    if (this.smooth <= 0) return 0;
+    const maxR = Math.floor(Math.min(96, this.widget.width * 0.05)); // ≤5% of width, cap 96px
+    return Math.max(1, Math.floor(this.smooth * this.smooth * maxR));
+  }
+
   resize() {
     // Keep drawingBuffer in device pixels to avoid resampling shimmer
     const dpr = Math.max(1, window.devicePixelRatio || 1);
@@ -1844,11 +1919,31 @@ class App {
           }
         }
 
+        // before the lanes loop, ensure scratch size once
+        this.ensureEnvelopeScratch(width);
+
         for (let li=0; li<lanes.length; li++) {
           const [lane, y_mid, v_zoom_ratio] = lanes[li];
+
           lane.fillPixelExtents(this.widget.h_offset, width, this.widget.h_zoom_ratio,
                                 display_mins, display_maxes, scratch_mins, scratch_maxes);
-          const spans = spansFromExtents(y_mid, v_zoom_ratio, width, this.widget.height, scratch_mins, scratch_maxes);
+
+          // Choose which arrays feed the spans
+          let minsForSpans = scratch_mins;
+          let maxsForSpans = scratch_maxes;
+
+          // Apply smoothing ONLY for the zoomed-out envelope (columns mode)
+          if (this.detailMode === 'columns' && this.smooth > 0) {
+            const rPx = this.computeSmoothRadiusPx();
+            smoothEnvelopeBox(scratch_mins, scratch_maxes, display_mins, display_maxes,
+                              rPx, this.envelope.psC, this.envelope.psR);
+            minsForSpans = display_mins;
+            maxsForSpans = display_maxes;
+          }
+
+          const spans = spansFromExtents(y_mid, v_zoom_ratio, width, this.widget.height,
+                                         minsForSpans, maxsForSpans);
+
           channelSpans.push(spans);
           channelTints.push(this.widget.channelTint(li, lanes.length, 1.0));
         }
@@ -1981,6 +2076,24 @@ btnSynthetic.addEventListener('click', ()=>{
 function setStyleLabel() { btnStyle.textContent = 'Style: ' + (app.widget.display_style===DisplayStyle.Split?'Split':'Mono'); }
 btnStyle.addEventListener('click', ()=>{ app.widget.cycleDisplayStyle(false); setStyleLabel(); app.requestFrame(); });
 setStyleLabel();
+
+/* Smooth slider */
+const smoothSlider = document.getElementById('smoothSlider');
+const smoothVal = document.getElementById('smoothVal');
+
+function updateSmoothUI(){
+  const px = app.computeSmoothRadiusPx ? app.computeSmoothRadiusPx() : 0;
+  smoothVal.textContent = String(smoothSlider.value);
+  smoothSlider.title = `Envelope smoothing radius ≈ ${px}px`;
+}
+
+smoothSlider.addEventListener('input', (e)=>{
+  app.smooth = (+e.target.value) / 100.0; // 0..1
+  updateSmoothUI();
+  app.requestFrame();
+});
+
+updateSmoothUI();
 
 /* Canvas interactions */
 function canvasPos(evt) {
