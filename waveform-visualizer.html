@@ -2178,8 +2178,27 @@ class App {
             ch.calc_display_data(sourceStartF, mins, maxs, wClip, tspp_src);
 
             const t = smoothstep(BLEND_START_SRC, BLEND_END_SRC, sdx_src);
-            // Always build columns, but fade by (1 - t)
-            const spans = spansFromExtents(yMid, v_zoom_ratio, wClip, this.widget.height, mins, maxs);
+            // Optionally smooth the per-pixel envelope for the timeline clip
+            let minsForSpans = mins, maxsForSpans = maxs;
+            if (this.smooth > 0) {
+              const rPx = this.computeSmoothRadiusPx();     // pixels
+              this.ensureEnvelopeScratch(wClip);            // prefix sums size n+1
+              const sMins = new Int16Array(wClip);
+              const sMaxs = new Int16Array(wClip);
+              smoothEnvelopeBox(
+                mins, maxs, sMins, sMaxs,
+                rPx, this.envelope.psC, this.envelope.psR
+              );
+              minsForSpans = sMins; maxsForSpans = sMaxs;
+            }
+
+            // Always build columns, but fade by (1 - t).
+            // If smoothing is on, don't force a minimum thickness.
+            const minThickTL = (this.smooth <= 0 ? 1.5 : 0);
+            const spans = spansFromExtents(
+              yMid, v_zoom_ratio, wClip, this.widget.height,
+              minsForSpans, maxsForSpans, minThickTL
+            );
             const tintCol = tint.slice(); tintCol[3] = 1.0 - t;
             batches.push({ spans, xOffsetPx: this.widget.left + px0, tint: tintCol });
 
