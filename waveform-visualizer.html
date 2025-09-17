@@ -96,6 +96,31 @@ const LUT_CACHE_PAGES = 32;
 const clamp = (v,a,b)=> Math.min(Math.max(v,a),b);
 const lerp = (a,b,t)=> a + (b-a)*t;
 
+/* ---------------------------- API Configuration ---------------------------- */
+const SUNO_BASE_URL = "http://localhost:8000";
+const SUNO_API_KEY = "3caf01b89d47488c9f6b255ba375ca61";
+
+async function fetchProjectData() {
+  try {
+    const response = await fetch(`${SUNO_BASE_URL}/api/studio/project/06502984-1f79-40d4-9646-f6599cc1610e`, {
+      method: 'GET',
+      headers: {
+        'Accept': '*/*',
+        'Authorization': `Bearer ${SUNO_API_KEY}`,
+        'Device-Id': '16a13878-2eb8-4ee5-a577-15fabceec206'
+      }
+    });
+
+    const data = await response.json();
+    console.log('Project data:', data);
+  } catch (error) {
+    console.error('Error fetching project data:', error);
+  }
+}
+
+// Call on page load
+window.addEventListener('load', fetchProjectData);
+
 /* ------------------------------ Random Helpers ------------------------------ */
 
 const sleep = (ms)=> new Promise(r=>setTimeout(r,ms));
