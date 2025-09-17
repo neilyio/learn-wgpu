@@ -1288,12 +1288,22 @@ function smoothEnvelopeBox(mins, maxs, outMins, outMaxs, radiusPx, psC, psR) {
 /* Build spans (per-pixel vertical strips) */
 function spansFromExtents(y_mid, v_zoom_ratio, width, height_px, mins, maxes) {
   const spans = new Float32Array(width*2); // [yMin,yMax] per instance
+  const MIN_THICKNESS_PX = 1.5; // minimum visible thickness for envelope
   for (let x=0;x<width;x++){
     const maxv = maxes[x], minv = mins[x];
     const y0 = y_mid - maxv * v_zoom_ratio;
     const y1 = y_mid - minv * v_zoom_ratio;
-    const yMin = Math.max(0, Math.min(y0,y1));
-    const yMax = Math.min(height_px, Math.max(y0,y1));
+    let yMin = Math.max(0, Math.min(y0,y1));
+    let yMax = Math.min(height_px, Math.max(y0,y1));
+
+    // Ensure minimum thickness so envelope stays visible when zoomed in
+    const thickness = yMax - yMin;
+    if (thickness < MIN_THICKNESS_PX) {
+      const expand = (MIN_THICKNESS_PX - thickness) * 0.5;
+      yMin = Math.max(0, yMin - expand);
+      yMax = Math.min(height_px, yMax + expand);
+    }
+
     const i = x*2; spans[i]=yMin; spans[i+1]=yMax;
   }
   return spans;
