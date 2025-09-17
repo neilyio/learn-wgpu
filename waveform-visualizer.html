@@ -113,6 +113,15 @@ async function fetchProjectData() {
 
     const data = await response.json();
     console.log('Project data:', data);
+    // Build a timeline from the fetched project and hook it up
+    if (data && data.state && data.state.tracks) {
+      app.setTimelineFromProject(data);
+      if (!app.widget.sound) { // ensure something is audible/visible
+        app.widget.openSynthetic();
+        updateHelp();
+      }
+      app.requestFrame();
+    }
   } catch (error) {
     console.error('Error fetching project data:', error);
   }
@@ -129,6 +138,15 @@ async function sha256Hex(buf) {
   const hash = await crypto.subtle.digest("SHA-256", buf);
   const a = new Uint8Array(hash);
   return [...a].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+
+function hexToRGBA(hex, a=1){
+  if (!hex) return [1,1,1,a];
+  const s = hex.replace('#','');
+  const r = parseInt(s.slice(0,2),16)/255;
+  const g = parseInt(s.slice(2,4),16)/255;
+  const b = parseInt(s.slice(4,6),16)/255;
+  return [r,g,b,a];
 }
 
 /* ---------------------------- Browser Cache API ----------------------------- */
@@ -1068,6 +1086,80 @@ class CacheBuilder {
   }
 }
 
+/* --------------------------- Asset Bank (pluggable) ------------------------- */
+/* Minimal interface:
+     - getClipSound(clip): returns Sound if cached/ready; kicks off async load
+       if needed and returns null for now. When a load completes, it calls the
+       supplied onReady() callback so the UI can re-render.
+     - registerSound(key, sound): manually seed an asset (optional).
+   Backing store is intentionally abstract: you can later swap fetch/decode
+   logic without touching callers. */
+class AssetBank {
+  constructor(audioContext, onReady) {
+    this.actx = audioContext;
+    this.onReady = onReady;
+    // One map is enough since we just need a unique key per clip.
+    // Key can be clip.assetId or clip.srcUrl.
+    this._entries = new Map(); // key -> { sound?:Sound, loading?:boolean, error?:any }
+  }
+  _keyFromClip(clip) {
+    return clip?.assetId ?? clip?.srcUrl ?? null;
+  }
+  registerSound(key, sound) {
+    if (!key || !sound) return;
+    this._entries.set(key, { sound, loading: false });
+  }
+  getClipSound(clip) {
+    const key = this._keyFromClip(clip);
+    if (!key) return null;
+    const entry = this._entries.get(key);
+    if (entry?.sound) return entry.sound;
+    if (!entry) this._entries.set(key, { loading: false });
+    const e = this._entries.get(key);
+    if (!e.loading) {
+      e.loading = true;
+      this._loadClip(clip)
+        .then(sound => { e.sound = sound; e.loading = false; this.onReady?.(); })
+        .catch(err => { e.error = err; e.loading = false; console.error('Asset load failed:', key, err); });
+    }
+    return null;
+  }
+  async _loadClip(clip) {
+    // If a future backend provides a Sound directly, respect it.
+    if (clip && clip._providedSound) return clip._providedSound;
+
+    // Construct URL from clipId if available, otherwise use srcUrl
+    let audioUrl = clip.srcUrl;
+    if (!audioUrl && clip.assetId) {
+      // Try .m4a first, then .opus fallback (based on console logs)
+      audioUrl = `https://cdn1.suno.ai/${clip.assetId}.m4a`;
+    }
+
+    if (!audioUrl) throw new Error('No srcUrl or assetId for clip');
+
+    try {
+      const res = await fetch(audioUrl, { mode: 'cors', credentials: 'omit' });
+      if (!res.ok && audioUrl.endsWith('.m4a')) {
+        // Fallback to .opus if .m4a fails
+        audioUrl = `https://cdn1.suno.ai/${clip.assetId}.opus`;
+        const res2 = await fetch(audioUrl, { mode: 'cors', credentials: 'omit' });
+        if (!res2.ok) throw new Error(`HTTP ${res2.status} for ${audioUrl}`);
+        const ab = await res2.arrayBuffer();
+        const audioBuf = await this.actx.decodeAudioData(ab.slice(0));
+        return await Sound.fromAudioBuffer(audioBuf, clip.name || 'clip');
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status} for ${audioUrl}`);
+
+      const ab = await res.arrayBuffer();
+      // Safari needs a copy; use .slice(0) to force one.
+      const audioBuf = await this.actx.decodeAudioData(ab.slice(0));
+      return await Sound.fromAudioBuffer(audioBuf, clip.name || 'clip');
+    } catch (error) {
+      throw new Error(`Failed to load audio for clip ${clip.name}: ${error.message}`);
+    }
+  }
+}
+
 /* ------------------------------ Lane & Helpers ------------------------------ */
 
 const DisplayStyle = { Split:0, Mono:1 };
@@ -1201,6 +1293,44 @@ function spansFromExtents(y_mid, v_zoom_ratio, width, height_px, mins, maxes) {
     const i = x*2; spans[i]=yMin; spans[i+1]=yMax;
   }
   return spans;
+}
+
+/* ------------------------ DAW Timeline (beats-based) ------------------------ */
+class DawClip {
+  constructor(raw, markersRegistry){
+    this.name = raw.name || '';
+    this.startBeats = +raw.startBeats || 0;
+    this.endBeats = +raw.endBeats || 0;
+    this.readStartBeats = +raw.readStartBeats || 0; // where to start reading from the asset, in beats
+    this.color = raw.color || null;
+    // Identify the source asset for this clip (flexible to different JSON shapes)
+    this.assetId = raw.assetId ?? raw.asset_id ?? raw.asset?.id ?? raw.audioAssetId ?? raw.clipId ?? null;
+    this.srcUrl  = raw.srcUrl  ?? raw.url     ?? raw.audioUrl   ?? raw.asset?.url   ?? null;
+    this.warp = (raw.warp && raw.warp.enabled)
+      ? { enabled:true, markers: (markersRegistry?.[raw.warp.markersHash] || null) }
+      : { enabled:false, markers:null };
+  }
+}
+class DawTrack {
+  constructor(raw, markersRegistry){
+    this.id = raw.id;
+    this.name = raw.name || '';
+    this.color = raw.color || '#3498db';
+    this.height = Math.max(24, raw.height || 88); // CSS px
+    this.clips = (raw.clips||[]).map(c=> new DawClip(c, markersRegistry));
+  }
+}
+class DawTimeline {
+  constructor(project, sampleRate){
+    const st = project?.state || {};
+    this.sampleRate = sampleRate || 44100;
+    this.bps = st?.timing?.fallbackBPS || 2; // beats per second
+    const reg = st?.markersRegistry || {};
+    this.tracks = (st.tracks||[]).map(t=> new DawTrack(t, reg));
+    let maxBeat = 0;
+    for (const tr of this.tracks) for (const c of tr.clips) if (c.endBeats>maxBeat) maxBeat = c.endBeats;
+    this.totalBeats = maxBeat;
+  }
 }
 
 /* Catmull–Rom curve + dots builder */
@@ -1630,6 +1760,37 @@ class GLPipelines {
       gl.bindVertexArray(null);
     }
   }
+
+  /* Render multiple independent column batches with their own X offsets
+     (used to place clips at the correct timeline positions). */
+  renderColumnBatches(batches, width, height){
+    const gl = this.gl;
+    gl.viewport(0,0,width,height);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clearColor(44/255,51/255,59/255,1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.useProgram(this.colsProg);
+    gl.uniform2f(this.colsLoc.uViewport, width, height);
+    gl.bindVertexArray(this.colsVAO);
+
+    for (const b of batches){
+      const spans = b.spans;
+      if (!spans || spans.length===0) continue;
+      const needBytes = spans.length * 4;
+      this.colsCapacity = this.ensureBufferCapacity(this.colsVBO, this.colsCapacity, needBytes);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.colsVBO);
+      this.orphan(gl.ARRAY_BUFFER, this.colsCapacity);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, spans);
+      const tint = b.tint || WAVE_PRIMARY;
+      gl.uniform4f(this.colsLoc.uTint, tint[0], tint[1], tint[2], tint[3] ?? 1.0);
+      gl.uniform1f(this.colsLoc.uXOff, b.xOffsetPx || 0.0);
+      const count = (spans.length/2)|0;
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+    }
+    gl.bindVertexArray(null);
+  }
 }
 
 /* ------------------------------- SoundWidget ------------------------------- */
@@ -1683,6 +1844,7 @@ class SoundWidget {
     this.sound = null;
     this.can_sleep_hint = false;
     this.display_style = DisplayStyle.Split;
+    this.timeline = null; // when set, pan/zoom operates over the DAW timeline
   }
   static MIN_SPP = 1.0/4096.0;
   static DOTS_MIN_SPACING_PX = 0.75;
@@ -1754,7 +1916,9 @@ class SoundWidget {
     this.can_sleep_hint = false;
   }
   async advance(input, dt) {
-    const total_len = this.sound?.channels?.[0]?.getLength?.() ?? (44100*10);
+    const total_len = this.timeline
+      ? Math.ceil((this.timeline.totalBeats||0) * (this.timeline.sampleRate / Math.max(0.0001, this.timeline.bps||2)))
+      : (this.sound?.channels?.[0]?.getLength?.() ?? (44100*10));
 
     if (this.h_zoom_ratio < 0) {
       this.h_zoom_ratio = total_len / Math.max(1,this.width);
@@ -1863,11 +2027,12 @@ class SoundWidget {
 /* ----------------------------------- App ----------------------------------- */
 
 class App {
-  constructor(gl, canvas) {
+  constructor(gl, canvas, actx) {
     this.canvas = canvas;
     this.gl = gl;
     this.pipes = new GLPipelines(gl);
     this.widget = new SoundWidget();
+    this.assetBank = new AssetBank(actx, ()=>this.requestFrame());
     this.input = new InputState();
     this.lastTime = performance.now();
     this.runningRAF = null;
@@ -1875,6 +2040,8 @@ class App {
     this.detailMode = 'columns'; // 'columns' | 'curve' - mutually exclusive modes
     this.smooth = 0; // 0..1 (from slider)
     this.envelope = { psC: new Float32Array(0), psR: new Float32Array(0) }; // prefix sums scratch
+    this.timeline = null;
+    this.dpr = 1;
   }
 
   ensureEnvelopeScratch(n){
@@ -1899,11 +2066,19 @@ class App {
     const w = Math.floor(this.canvas.clientWidth  * dpr);
     const h = Math.floor(this.canvas.clientHeight * dpr);
     if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w; 
+      this.canvas.width = w;
       this.canvas.height = h;
+      this.dpr = (this.canvas.clientWidth>0) ? (w / this.canvas.clientWidth) : 1;
       this.gl.viewport(0, 0, w, h);
       this.widget.setRect(0, 0, w, h);
     }
+  }
+  cssToDevice(px){ return Math.round(px * this.dpr); }
+
+  setTimelineFromProject(project){
+    const sr = this.widget.sound?.sample_rate || 44100;
+    this.timeline = new DawTimeline(project, sr);
+    this.widget.timeline = this.timeline;
   }
   requestFrame() {
     if (this.runningRAF) return;
@@ -1912,6 +2087,8 @@ class App {
       this.resize();
       const dt = Math.min(0.05, (t - this.lastTime)/1000); this.lastTime = t;
 
+      // Keep widget aware of the active timeline (if any)
+      this.widget.timeline = this.timeline;
       await this.widget.advance(this.input, dt);
 
       const channelSpans = [];
@@ -1924,7 +2101,69 @@ class App {
       let sampleSpacing = 1.0;
 
       const sound = this.widget.sound;
-      if (sound) {
+      if (this.timeline) {
+        // ---- DAW Timeline render path (columns-only; uses existing LUT renderer) ----
+        const tl = this.timeline;
+        const sPB = tl.sampleRate / Math.max(0.0001, tl.bps||2); // "timeline samples" per beat
+        const tspp = this.widget.h_zoom_ratio;                    // timeline samples per pixel
+        const leftTS = this.widget.h_offset;
+        const rightTS = leftTS + this.widget.width * tspp;
+        const leftBeat = leftTS / sPB, rightBeat = rightTS / sPB;
+
+        const batches = [];
+        let yCursor = 0;
+        for (const tr of tl.tracks){
+          const thCss = Math.max(20, tr.height || 88);
+          const th = this.cssToDevice(thCss);
+          const yMid = yCursor + Math.floor(th/2);
+          const v_zoom_ratio = th / 65536.0; // match existing vertical mapping
+          const tint = hexToRGBA(tr.color || '#3498db', 1.0);
+
+          for (const clip of tr.clips){
+            const cStart = clip.startBeats, cEnd = clip.endBeats;
+            if (cEnd <= cStart) continue;
+            if (cEnd < leftBeat || cStart > rightBeat) continue; // not visible
+
+            const visB0 = Math.max(cStart, leftBeat);
+            const visB1 = Math.min(cEnd, rightBeat);
+            const visTS0 = visB0 * sPB;
+            const visTS1 = visB1 * sPB;
+            const px0 = Math.floor((visTS0 - leftTS) / tspp);
+            const px1 = Math.ceil((visTS1 - leftTS) / tspp);
+            const wClip = Math.max(0, px1 - px0);
+            if (wClip<=0) continue;
+
+            // Constant-tempo fast path: sourceStart = timelineSample + K
+            const readStartSamples = clip.readStartBeats * sPB;
+            const shiftK = readStartSamples - (clip.startBeats * sPB);
+            const sourceStartF_timeline = leftTS + px0*tspp + shiftK;
+
+            const mins = new Int16Array(wClip);
+            const maxs = new Int16Array(wClip);
+
+            // Use each clip's own audio via the AssetBank, fallback to main sound
+            let clipSound = this.assetBank.getClipSound(clip);
+            if (!clipSound) clipSound = sound; // fallback to main loaded sound
+            if (!clipSound) continue; // still no audio available
+            const ch = clipSound?.channels?.[0];
+            if (!ch) continue;
+            // Scale timeline sample-space to the clip's source sample-space
+            const scale = (clipSound.sample_rate && tl.sampleRate) ? (clipSound.sample_rate / tl.sampleRate) : 1.0;
+            const sourceStartF = sourceStartF_timeline * scale;
+            const tspp_src = tspp * scale;
+            await ch.prefetch_for_display(sourceStartF, wClip, tspp_src);
+            ch.calc_display_data(sourceStartF, mins, maxs, wClip, tspp_src);
+
+            const spans = spansFromExtents(yMid, v_zoom_ratio, wClip, this.widget.height, mins, maxs);
+            batches.push({ spans, xOffsetPx: this.widget.left + px0, tint });
+          }
+
+          yCursor += th;
+        }
+
+        this.pipes.renderColumnBatches(batches, this.canvas.width, this.canvas.height);
+
+      } else if (sound) {
         const width = Math.max(1, this.widget.width)|0;
         const lanes = this.widget.buildLanes(sound);
 
@@ -2056,7 +2295,10 @@ if (!gl) { alert('WebGL2 not available'); throw new Error('WebGL2 not available'
 // Disable dithering - less fragment work with no visual change on solid UI colors
 gl.disable(gl.DITHER);
 
-const app = new App(gl, canvas);
+/* Audio decoding via Web Audio (used by AssetBank and local loads) */
+const actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+
+const app = new App(gl, canvas, actx);
 app.requestFrame();
 
 const fileInput = document.getElementById('fileInput');
@@ -2071,12 +2313,12 @@ function updateHelp() {
   const sr = s?.sample_rate ?? 0;
   const nch = s?.num_channels ?? 0;
   const len = s?.channels?.[0]?.getLength?.() ?? 0;
-  help.textContent = s ? `Loaded: ${s.filename || '(buffer)'} • ${nch}ch @ ${sr}Hz • ${len.toLocaleString()} samples`
-                       : `No audio loaded. Use “Open audio…” or “Load synthetic demo”.`;
+  const tl = app.timeline;
+  const base = s ? `Loaded: ${s.filename || '(buffer)'} • ${nch}ch @ ${sr}Hz • ${len.toLocaleString()} samples`
+                 : `No audio loaded. Use "Open audio…" or "Load synthetic demo".`;
+  help.textContent = tl ? `${base} • Timeline: ${tl.tracks.length} tracks @ ${tl.bps} BPS`
+                        : base;
 }
-
-/* Audio decoding via Web Audio (CORS-safe with local File/drag) */
-const actx = new (window.AudioContext || window.webkitAudioContext)({sampleRate:44100});
 
 async function loadFile(file) {
   const ab = await file.arrayBuffer();
