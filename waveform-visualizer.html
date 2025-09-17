@@ -95,6 +95,10 @@ const LUT_CACHE_PAGES = 32;
 
 const clamp = (v,a,b)=> Math.min(Math.max(v,a),b);
 const lerp = (a,b,t)=> a + (b-a)*t;
+const smoothstep = (a,b,x)=>{
+  const t = clamp((x - a)/(b - a), 0, 1);
+  return t*t*(3 - 2*t);
+};
 
 /* ---------------------------- API Configuration ---------------------------- */
 const SUNO_BASE_URL = "http://localhost:8000";
@@ -1336,10 +1340,11 @@ class DawTimeline {
 /* Catmull–Rom curve + dots builder */
 function buildLaneDotsAndCurve(lane, left_px, width_px, h_offset, h_zoom_ratio,
                                s0, s1, y_mid, v_zoom_ratio, sample_dx_px,
-                               dots, outLines) {
+                               dots, outLines, sampleStep = 1) {
   const x_min = left_px - 4.0;
   const x_max = (left_px + width_px + 4.0);
   const pts = [];
+  sampleStep = Math.max(1, sampleStep|0);
   if (lane.kind==='Channel'){
     const ch = lane.payload;
     let remaining = (s1 - s0)|0;
@@ -1351,7 +1356,7 @@ function buildLaneDotsAndCurve(lane, left_px, width_px, h_offset, h_zoom_ratio,
       const take  = Math.min(remaining, avail);
       // prefetch page(s) for this slice (no await to keep frame fluid)
       SliceI16.prefetchRange(block.samples, pos.sample_idx, take);
-      for (let j=0;j<take;j++){
+      for (let j=0;j<take;j+=sampleStep){
         const s = abs + j;
         const x = left_px + ((s - h_offset) / h_zoom_ratio);
         if (x < x_min || x > x_max) continue;
@@ -1363,20 +1368,20 @@ function buildLaneDotsAndCurve(lane, left_px, width_px, h_offset, h_zoom_ratio,
       if (!ch.incrementSoundPos(pos, take)) break;
     }
   }else{
-    // Mono mix: iterate once, average current sample from each channel (sync)
+    // Mono mix: step by sampleStep
     const chs = lane.payload;
     const scans = chs.map(c=> c.getSoundPosFromSampleIdx(s0|0));
     let abs = s0|0;
-    for (let s=s0; s<s1; s++){
+    for (let s=s0; s<s1; s+=sampleStep){
       let sum=0, n=0;
       for (let ci=0; ci<chs.length; ci++){
         const ch = chs[ci]; const pos = scans[ci];
         if (pos.block_idx >= ch.blocks.length) continue;
         const blk = ch.blocks[pos.block_idx];
-        if (pos.sample_idx >= blk.len) { ch.incrementSoundPos(pos,1); continue; }
+        if (pos.sample_idx >= blk.len) { ch.incrementSoundPos(pos,sampleStep); continue; }
         SliceI16.prefetchRange(blk.samples, pos.sample_idx, 1);
         sum += SliceI16.getSync(blk.samples, pos.sample_idx); n++;
-        ch.incrementSoundPos(pos,1);
+        ch.incrementSoundPos(pos,sampleStep);
       }
       if (n>0){
         const x = left_px + ((abs - h_offset) / h_zoom_ratio);
@@ -1385,7 +1390,7 @@ function buildLaneDotsAndCurve(lane, left_px, width_px, h_offset, h_zoom_ratio,
           dots.push(x,y); pts.push([x,y]);
         }
       }
-      abs++;
+      abs += sampleStep;
     }
   }
   if (sample_dx_px >= 1.0 && pts.length >= 2) {
@@ -2110,8 +2115,9 @@ class App {
         const rightTS = leftTS + this.widget.width * tspp;
         const leftBeat = leftTS / sPB, rightBeat = rightTS / sPB;
 
-        // Per-clip decision; turn on detail when ≥ ~1.8 px per SOURCE sample
-        const TH_ON_SRC = 1.8;
+        // Per-clip decision with smooth grow-in transition
+        const BLEND_START_SRC = 0.15;
+        const BLEND_END_SRC = 2.25;
 
         const batches = [];
         const detailRenders = []; // Store individual clip renders for different colors
@@ -2161,17 +2167,21 @@ class App {
             await ch.prefetch_for_display(sourceStartF, wClip, tspp_src);
             ch.calc_display_data(sourceStartF, mins, maxs, wClip, tspp_src);
 
-            // Decide per-clip whether to show detailed PCM (polyline/dots)
-            if (sdx_src >= TH_ON_SRC) {
+            const t = smoothstep(BLEND_START_SRC, BLEND_END_SRC, sdx_src);
+            // Always build columns, but fade by (1 - t)
+            const spans = spansFromExtents(yMid, v_zoom_ratio, wClip, this.widget.height, mins, maxs);
+            const tintCol = tint.slice(); tintCol[3] = 1.0 - t;
+            batches.push({ spans, xOffsetPx: this.widget.left + px0, tint: tintCol });
+
+            // Build (decimated) curve when t>0
+            if (t > 0) {
               anyDetails = true;
+              const sampleStep = Math.max(1, Math.floor((1.0 / Math.max(sdx_src, 1e-6))));
+              const effDx = sdx_src * sampleStep;
               const clipTotalLen = ch.getLength();
               if (clipTotalLen > 0) {
                 const s0 = Math.max(0, Math.floor(sourceStartF));
                 const s1 = Math.min(clipTotalLen, Math.ceil(sourceStartF + wClip * tspp_src) + 1);
-                const sample_dx_px = sdx_src;
-                sampleSpacing = sample_dx_px;
-
-                // Build polyline/dots for this clip with its own color
                 const clipDots = [];
                 const clipLines = [];
                 const clipLane = Lane.Channel(ch);
@@ -2181,86 +2191,73 @@ class App {
                   sourceStartF, tspp_src,
                   s0, s1,
                   yMid, v_zoom_ratio,
-                  sample_dx_px,
-                  clipDots, clipLines
+                  effDx,
+                  clipDots, clipLines, sampleStep
                 );
-
-                // Store render info for this clip
-                if (clipLines.length > 0 || clipDots.length > 0) {
-                  detailRenders.push({
-                    dots: clipDots,
-                    lines: clipLines,
-                    color: tint,
-                    sampleSpacing: sample_dx_px
-                  });
-                }
+                detailRenders.push({
+                  dots: clipDots,
+                  lines: clipLines,
+                  color: [tint[0],tint[1],tint[2], t],   // fade IN by t
+                  sampleSpacing: effDx
+                });
               }
-            } else {
-              // Columns mode
-              const spans = spansFromExtents(yMid, v_zoom_ratio, wClip, this.widget.height, mins, maxs);
-              batches.push({ spans, xOffsetPx: this.widget.left + px0, tint });
             }
           }
 
           yCursor += th;
         }
 
-        // Render based on what any clip requested
-        if (anyDetails) {
-          // Clear screen once
-          const gl = this.gl;
-          gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-          gl.enable(gl.BLEND);
-          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-          gl.clearColor(44/255, 51/255, 59/255, 1.0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
-
-          // Render each clip's details with its own color using direct WebGL calls
+        // Render columns first (clears the buffer), then overlay details
+        if (batches.length > 0) {
+          this.pipes.renderColumnBatches(batches, this.canvas.width, this.canvas.height);
+        }
+        if (detailRenders.length > 0) {
+          if (batches.length === 0) {
+            // clear once if we didn't draw columns
+            const gl = this.gl;
+            gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+            gl.enable(gl.BLEND);
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+            gl.clearColor(44/255,51/255,59/255,1.0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+          }
           for (const render of detailRenders) {
-            const lineThickness = clamp(render.sampleSpacing * 0.18, 1.2, 2.6);
-
-            // Render lines if any
+            const lineThickness = clamp(render.sampleSpacing * 0.18, 1.0, 2.6);
+            // lines
             if (render.lines.length > 0) {
+              const gl = this.gl;
               gl.useProgram(this.pipes.lineProg);
               gl.uniform2f(this.pipes.lineLoc.uViewport, this.canvas.width, this.canvas.height);
               gl.uniform1f(this.pipes.lineLoc.uThickPx, lineThickness);
               gl.uniform4f(this.pipes.lineLoc.uTint, render.color[0], render.color[1], render.color[2], render.color[3]);
-
               const instances = (render.lines.length / 4) | 0;
               const needBytes = render.lines.length * 4;
               this.pipes.lineCapacity = this.pipes.ensureBufferCapacity(this.pipes.lineVBO, this.pipes.lineCapacity, needBytes);
-
               gl.bindBuffer(gl.ARRAY_BUFFER, this.pipes.lineVBO);
               this.pipes.orphan(gl.ARRAY_BUFFER, this.pipes.lineCapacity);
               gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(render.lines));
-
               gl.bindVertexArray(this.pipes.lineVAO);
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, instances);
               gl.bindVertexArray(null);
             }
-
-            // Render dots if enabled and any exist
+            // dots (optional)
             if (this.widget.show_sample_dots && render.dots.length > 0) {
+              const gl = this.gl;
               gl.useProgram(this.pipes.circleProg);
               gl.uniform2f(this.pipes.circleLoc.uViewport, this.canvas.width, this.canvas.height);
               gl.uniform1f(this.pipes.circleLoc.uSampleSpacingPx, render.sampleSpacing);
               gl.uniform4f(this.pipes.circleLoc.uTint, render.color[0], render.color[1], render.color[2], render.color[3]);
-
               const instances = render.dots.length/2|0;
               const needBytes = render.dots.length * 4;
               this.pipes.circleCapacity = this.pipes.ensureBufferCapacity(this.pipes.circleVBO, this.pipes.circleCapacity, needBytes);
               gl.bindBuffer(gl.ARRAY_BUFFER, this.pipes.circleVBO);
               this.pipes.orphan(gl.ARRAY_BUFFER, this.pipes.circleCapacity);
               gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(render.dots));
-
               gl.bindVertexArray(this.pipes.circleVAO);
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, instances);
               gl.bindVertexArray(null);
             }
           }
-        } else if (batches.length > 0) {
-          // Use column batches for waveform blocks
-          this.pipes.renderColumnBatches(batches, this.canvas.width, this.canvas.height);
         }
 
       } else if (sound) {
@@ -2312,41 +2309,63 @@ class App {
           channelTints.push(this.widget.channelTint(li, lanes.length, 1.0));
         }
 
+        // Pixels-per-sample
         const sdx = 1.0 / this.widget.h_zoom_ratio;
-        
-        // Mutually exclusive rendering modes with hysteresis
-        const TH_ON  = 1.8;   // switch to curve+dots above this
-        const TH_OFF = 1.2;   // switch back to columns below this
-        if (this.detailMode === 'columns' && sdx > TH_ON)  this.detailMode = 'curve';
-        if (this.detailMode === 'curve'   && sdx < TH_OFF) this.detailMode = 'columns';
 
-        // Use the mode - no cross-fade
-        let lineThickness = 1.5;
-        let lineColor = [WAVE_PRIMARY[0],WAVE_PRIMARY[1],WAVE_PRIMARY[2], 1.0];
-        
-        if (this.detailMode === 'columns') {
-          this.columnsAlpha = 1.0;
-          dots = [];
-          lines = [];
-        } else {
-          this.columnsAlpha = 0.0;
-          lineThickness = clamp(sdx * 0.18, 1.2, 2.6);
-          
-          const sample_dx_px = sdx;
-          if (this.widget.show_sample_dots && sample_dx_px >= SoundWidget.DOTS_MIN_SPACING_PX) {
+        // Start showing the curve much earlier, reach full curve by ~2.25 px/sample
+        const BLEND_START = 0.15;   // much earlier than before
+        const BLEND_END   = 2.25;
+
+        const detailT = smoothstep(BLEND_START, BLEND_END, sdx); // 0..1
+        this.columnsAlpha = 1.0 - detailT;
+
+        // Build curve only if there's any contribution
+        let lineThickness = lerp(1.0, 2.6, detailT);
+        let lineColor = [WAVE_PRIMARY[0], WAVE_PRIMARY[1], WAVE_PRIMARY[2], detailT];
+
+        dots = [];
+        lines = [];
+
+        if (detailT > 0.0) {
+          // When zoomed out, decimate samples so we don't explode work:
+          // choose ~≤1 point per pixel
+          const sampleStep = Math.max(1, Math.floor((1.0 / Math.max(sdx, 1e-6))));
+
+          // Effective spacing between *drawn* samples (after decimation)
+          const effSampleDxPx = sdx * sampleStep;
+
+          if (this.widget.show_sample_dots && effSampleDxPx >= SoundWidget.DOTS_MIN_SPACING_PX) {
             const total_len = sound.channels[0].getLength();
             if (total_len > 0) {
               const s0 = Math.max(0, Math.floor(this.widget.h_offset));
               const s1 = Math.min(total_len, Math.ceil(this.widget.h_offset + this.widget.width * this.widget.h_zoom_ratio) + 1);
 
-              sampleSpacing = sample_dx_px;
-              dots = [];
-              lines = [];
               for (const [lane, y_mid, v_zoom_ratio] of lanes) {
-                buildLaneDotsAndCurve(lane, this.widget.left, this.widget.width,
-                                      this.widget.h_offset, this.widget.h_zoom_ratio,
-                                      s0, s1, y_mid, v_zoom_ratio, sample_dx_px,
-                                      dots, lines);
+                buildLaneDotsAndCurve(
+                  lane,
+                  this.widget.left, this.widget.width,
+                  this.widget.h_offset, this.widget.h_zoom_ratio,
+                  s0, s1, y_mid, v_zoom_ratio,
+                  effSampleDxPx,
+                  dots, lines, sampleStep               // <— NEW ARG
+                );
+              }
+            }
+          } else {
+            // No dots, but still render the line (using the same geometry)
+            const total_len = sound.channels[0].getLength();
+            if (total_len > 0) {
+              const s0 = Math.max(0, Math.floor(this.widget.h_offset));
+              const s1 = Math.min(total_len, Math.ceil(this.widget.h_offset + this.widget.width * this.widget.h_zoom_ratio) + 1);
+              for (const [lane, y_mid, v_zoom_ratio] of lanes) {
+                buildLaneDotsAndCurve(
+                  lane,
+                  this.widget.left, this.widget.width,
+                  this.widget.h_offset, this.widget.h_zoom_ratio,
+                  s0, s1, y_mid, v_zoom_ratio,
+                  sdx * sampleStep,
+                  dots, lines, sampleStep
+                );
               }
             }
           }
